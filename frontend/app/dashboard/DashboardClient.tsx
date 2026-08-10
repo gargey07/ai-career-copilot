@@ -18,6 +18,7 @@ import {
   RefreshCw,
   Mail,
   MapPin,
+  Moon,
   type LucideIcon,
 } from "lucide-react";
 import { API_URL } from "@/lib/api";
@@ -1919,6 +1920,82 @@ function RequestLinkForm() {
   );
 }
 
+// ── Download Plain Resume ───────────────────────────────────────────────────
+function DownloadPlainResumeButton({ userId, token }: { userId: string; token: string }) {
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const download = async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const res = await fetch(`${API_URL}/api/users/${userId}/resume/plain-download?t=${encodeURIComponent(token)}`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.pdf_url) {
+        window.open(data.pdf_url, "_blank");
+      } else {
+        setError(data.detail || "Couldn't generate resume right now.");
+      }
+    } catch {
+      setError("Couldn't reach the server.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-1">
+      <button
+        type="button"
+        onClick={download}
+        disabled={loading}
+        className="w-full py-1.5 px-3 rounded-md text-xs font-semibold text-center transition hover:opacity-90 disabled:opacity-50"
+        style={{ background: "var(--surface-muted)", color: "var(--text)", border: "1px solid var(--border)" }}
+      >
+        {loading ? "Generating..." : "Download Plain Resume"}
+      </button>
+      {error && <p className="text-xs text-center" style={{ color: "var(--coral)" }}>{error}</p>}
+    </div>
+  );
+}
+
+// ── Theme Toggle ──────────────────────────────────────────────────────────────
+function ThemeToggle() {
+  const [theme, setTheme] = useState<"light" | "dark">("light");
+
+  useEffect(() => {
+    const isDark = document.documentElement.classList.contains("dark") || 
+      (window.matchMedia("(prefers-color-scheme: dark)").matches && !document.documentElement.classList.contains("light"));
+    setTheme(isDark ? "dark" : "light");
+    if (isDark) document.documentElement.classList.add("dark");
+  }, []);
+
+  const toggle = () => {
+    const next = theme === "light" ? "dark" : "light";
+    setTheme(next);
+    if (next === "dark") {
+      document.documentElement.classList.add("dark");
+      document.documentElement.classList.remove("light");
+    } else {
+      document.documentElement.classList.add("light");
+      document.documentElement.classList.remove("dark");
+    }
+  };
+
+  return (
+    <button
+      onClick={toggle}
+      className="p-2 rounded-full hover:bg-[var(--surface-muted)] transition-colors"
+      style={{ color: "var(--text-muted)" }}
+      aria-label="Toggle dark mode"
+    >
+      {theme === "light" ? <Moon size={18} /> : <Sun size={18} />}
+    </button>
+  );
+}
+
 // ── Dashboard Content ──────────────────────────────────────────────────────────
 function DashboardContent() {
   const params = useSearchParams();
@@ -2160,9 +2237,13 @@ function DashboardContent() {
       <nav className="px-6 py-4" style={{ borderBottom: "1px solid var(--border)" }}>
         <div className="max-w-4xl mx-auto flex items-center justify-between">
           <BrandMark />
-          <div className="text-right">
-            <div className="text-sm font-medium" style={{ color: "var(--text)" }}>{user.name}</div>
-            <div className="text-xs" style={{ color: "var(--text-muted)" }}>{user.email}</div>
+          <div className="flex items-center gap-4 text-right">
+            <div>
+              <div className="text-sm font-medium" style={{ color: "var(--text)" }}>{user.name}</div>
+              <div className="text-xs" style={{ color: "var(--text-muted)" }}>{user.email}</div>
+            </div>
+            <div style={{ borderLeft: "1px solid var(--border)", height: "24px" }} />
+            <ThemeToggle />
           </div>
         </div>
       </nav>
@@ -2202,7 +2283,7 @@ function DashboardContent() {
               <Sparkles size={18} strokeWidth={1.75} style={{ color: "var(--primary)" }} />
               <span className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>Profile Strength</span>
             </div>
-            <div className="flex items-baseline justify-between gap-2">
+            <div className="flex items-baseline justify-between gap-2 mb-3">
               <div className="text-2xl font-extrabold" style={{ color: "var(--text)" }}>
                 {user.profile_strength ?? 0}%
               </div>
@@ -2216,6 +2297,7 @@ function DashboardContent() {
                 </a>
               )}
             </div>
+            <DownloadPlainResumeButton userId={user.id} token={token} />
           </Card>
         </div>
 
@@ -2491,8 +2573,8 @@ function DashboardContent() {
           <p>New matches every morning</p>
           <p className="mt-1">
             Questions?{" "}
-            <a href="mailto:gargeypatel123@gmail.com" className="hover:underline" style={{ color: "var(--primary)" }}>
-              gargeypatel123@gmail.com
+            <a href="mailto:gargey@dctwu.com" className="hover:underline" style={{ color: "var(--primary)" }}>
+              gargey@dctwu.com
             </a>
           </p>
           <AiDisclosure />

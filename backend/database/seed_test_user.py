@@ -34,7 +34,7 @@ TEST_USER = {
     "timezone": "Asia/Kolkata",
     "resume_text": (
         "GARGEY PATEL\n"
-        "UI/UX Designer | gargeypatel123@gmail.com | Mumbai, India\n\n"
+        "UI/UX Designer | gargey@dctwu.com | Mumbai, India\n\n"
         "SUMMARY\n"
         "Passionate UI/UX Designer with 3+ years of experience crafting intuitive digital experiences "
         "for web and mobile applications. Expert in user research, wireframing, and high-fidelity "

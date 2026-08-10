@@ -1027,3 +1027,26 @@ async def edit_cover_letter(user_id: str, match_id: str, payload: CoverLetterEdi
         logger.warning(f"   Cover-letter edit failed for match {match_id} ({e}).")
         raise HTTPException(500, "Couldn't save your edits — try again in a moment.")
     return {"status": "ok"}
+@router.post("/{user_id}/resume/plain-download")
+async def generate_plain_resume(user_id: str, background_tasks: BackgroundTasks, t: str = Query("")):
+    """
+    On-demand plain resume generation — no AI optimization, just the user's
+    base profile formatted into a nice PDF using their chosen template.
+    """
+    _require_dashboard_token(user_id, t)
+    
+    # We will just kick off a background task or run it inline?
+    # Because it uses Playwright, running it inline might block if it takes 10s.
+    # But returning a URL requires waiting. Wait, maybe we just await it?
+    # Playwright is async, so `await generate_plain_pdf(user_id)` is fine, 
+    # but it could timeout. Let's do it inline for now, it's a direct user action.
+    from core.pdf_generator import generate_plain_pdf
+    
+    try:
+        pdf_url = await generate_plain_pdf(user_id)
+        if not pdf_url:
+            raise HTTPException(400, "Could not generate resume. Make sure your profile has resume text.")
+        return {"status": "ok", "pdf_url": pdf_url}
+    except Exception as e:
+        logger.error(f"   ❌ Plain PDF generation failed for user {user_id}: {e}")
+        raise HTTPException(500, "Couldn't generate the PDF right now — try again in a minute.")

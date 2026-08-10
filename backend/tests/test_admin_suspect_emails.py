@@ -42,7 +42,7 @@ class _FakeSupabase:
 
 def _rows():
     return [
-        {"id": "u1", "name": "Gargey Patel", "email": "gargeypatel123@gmail.com", "is_active": True, "created_at": "2026-07-01"},
+        {"id": "u1", "name": "Gargey Patel", "email": "gargey@dctwu.com", "is_active": True, "created_at": "2026-07-01"},
         {"id": "u2", "name": "Ghost", "email": "gargeypatel123@gmial.com", "is_active": True, "created_at": "2026-06-30"},
         {"id": "u3", "name": "Kevin", "email": "kevin@yahoo.com", "is_active": True, "created_at": "2026-07-10"},
     ]
@@ -63,7 +63,7 @@ def test_scan_flags_only_the_bad_row(monkeypatch):
     flagged = result["flagged"][0]
     assert flagged["user_id"] == "u2"
     assert flagged["email"] == "gargeypatel123@gmial.com"
-    assert "gargeypatel123@gmail.com" in flagged["problem"]
+    assert "gargey@dctwu.com" in flagged["problem"]
 
 
 def test_scan_empty_when_nothing_bad(monkeypatch):

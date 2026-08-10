@@ -170,7 +170,7 @@ export default function Home() {
           <a href="https://gargey-patel-portfolio.vercel.app" className="hover:underline" style={{ color: "var(--primary)" }}>
             Gargey Patel
           </a>{" "}
-          · gargeypatel123@gmail.com
+          · gargey@dctwu.com
         </p>
         <AiDisclosure />
       </footer>

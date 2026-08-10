@@ -2,7 +2,7 @@
 
 > Wake up to 3 tailored jobs with AI-optimized resumes every morning.
 
-**Author:** Gargey Patel | gargeypatel123@gmail.com
+**Author:** Gargey Patel | gargey@dctwu.com
 **Status:** Active Development (v2.0)
 
 ---

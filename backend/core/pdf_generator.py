@@ -705,3 +705,47 @@ if __name__ == "__main__":
         print(f"Testing PDF generation for match: {match_id}")
         url = asyncio.run(generate_pdf_for_match(match_id))
         print(f"\n✅ PDF URL: {url}" if url else "\n⚠️  No URL returned (check logs)")
+async def generate_plain_pdf(user_id: str) -> Optional[str]:
+    """Generates a PDF for the user's base, untailored resume."""
+    supabase = get_supabase()
+    user_resp = supabase.table("users").select("name, email, preferred_locations, resume_template, linkedin_url, portfolio_url, github_url, resume_text").eq("id", user_id).single().execute()
+    user = user_resp.data or {}
+    resume_text = user.get("resume_text")
+    
+    if not resume_text:
+        return None
+
+    locations = user.get("preferred_locations") or []
+    user_location = locations[0] if locations else ""
+    template_name = user.get("resume_template") or "professional"
+    if not (TEMPLATES_DIR / f"resume_{template_name}.html").exists():
+        template_name = "modern"
+
+    pdf_filename = "plain_resume.pdf"
+    pdf_local_path = str(TMP_DIR / pdf_filename)
+    
+    html = render_resume_html(
+        user_name=user.get("name", "Applicant"),
+        user_email=user.get("email", ""),
+        job_title="",
+        company="",
+        resume_text=resume_text,
+        template_name=template_name,
+        user_location=user_location,
+        linkedin_url=user.get("linkedin_url") or "",
+        portfolio_url=user.get("portfolio_url") or "",
+        github_url=user.get("github_url") or "",
+    )
+
+    async with _pdf_lock:
+        await asyncio.wait_for(render_pdf(html, pdf_local_path), timeout=PDF_GENERATION_TIMEOUT_SECONDS)
+
+    storage_path = f"{user_id}/plain/{pdf_filename}"
+    pdf_url = upload_to_supabase_storage(pdf_local_path, storage_path)
+    
+    try:
+        os.remove(pdf_local_path)
+    except FileNotFoundError:
+        pass
+
+    return pdf_url

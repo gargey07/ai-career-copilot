@@ -33,6 +33,28 @@
   --shadow-e3: 0 12px 32px rgba(15,47,58,.12);
 }
 
+.dark {
+  /* Colors (dark theme) */
+  --bg: #0F172A;
+  --surface: #1E293B;
+  --surface-muted: #334155;
+  --border: #475569;
+  --text: #F8FAFC;
+  --text-muted: #94A3B8;
+  --primary: #F59E0B;
+  --primary-hover: #D97706;
+  --accent: #F97316;
+  --coral: #EF4444;
+  --danger: #EF4444;
+  --success: #10B981;
+  --warning: #F59E0B;
+
+  /* Elevation (darker shadows) */
+  --shadow-e1: 0 1px 3px rgba(0,0,0,.3);
+  --shadow-e2: 0 4px 12px rgba(0,0,0,.4);
+  --shadow-e3: 0 12px 32px rgba(0,0,0,.5);
+}
+
 * { box-sizing: border-box; }
 
 html { scroll-behavior: smooth; }

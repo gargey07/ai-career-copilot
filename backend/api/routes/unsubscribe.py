@@ -29,7 +29,7 @@ async def unsubscribe(token: str = Query(...)):
                 "Invalid link",
                 "That link isn't valid",
                 "This unsubscribe link is broken or has been tampered with. "
-                "Email gargeypatel123@gmail.com and we'll unsubscribe you by hand.",
+                "Email gargey@dctwu.com and we'll unsubscribe you by hand.",
             ),
             status_code=400,
         )
@@ -43,7 +43,7 @@ async def unsubscribe(token: str = Query(...)):
             render_message_page(
                 "Something went wrong",
                 "Couldn't process that",
-                "Something went wrong on our end. Email gargeypatel123@gmail.com and we'll take care of it.",
+                "Something went wrong on our end. Email gargey@dctwu.com and we'll take care of it.",
             ),
             status_code=500,
         )

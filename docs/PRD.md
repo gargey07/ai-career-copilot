@@ -2,7 +2,7 @@ so # Product Requirements Document (PRD)
 # AI Career Copilot — v2.0
 
 **Author:** Gargey Patel
-**Contact:** gargeypatel123@gmail.com
+**Contact:** gargey@dctwu.com
 **Status:** Active Development
 **Last Updated:** 2026-06-29
 

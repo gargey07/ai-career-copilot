@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     # explicitly once a real domain is pointed at the VPS instead of relying
     # on this fallback.
     backend_url: str = "https://n99tn44btm3ff0rx5pppaoqp.200.97.165.139.sslip.io"
-    founder_email: str = "gargeypatel123@gmail.com"
+    founder_email: str = "gargey@dctwu.com"
     digest_time: str = "07:00"
     max_jobs_per_user: int = 10
     ai_jobs_per_user: int = 3

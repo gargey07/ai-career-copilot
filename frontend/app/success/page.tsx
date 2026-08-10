@@ -84,8 +84,8 @@ function SuccessContent() {
 
         <p className="text-sm" style={{ color: "var(--text-muted)" }}>
           Questions? Email{" "}
-          <a href="mailto:gargeypatel123@gmail.com" className="hover:underline" style={{ color: "var(--primary)" }}>
-            gargeypatel123@gmail.com
+          <a href="mailto:gargey@dctwu.com" className="hover:underline" style={{ color: "var(--primary)" }}>
+            gargey@dctwu.com
           </a>
         </p>
       </div>

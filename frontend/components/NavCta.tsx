@@ -30,13 +30,18 @@ export function NavCta() {
   }
 
   return (
-    <a
-      href="/signup"
-      className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white transition hover:opacity-90"
-      style={{ background: "var(--primary)" }}
-    >
-      Join Free Beta
-      <ArrowRight size={16} strokeWidth={2} />
-    </a>
+    <div className="flex items-center gap-4">
+      <a href="/login" className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors">
+        Log In
+      </a>
+      <a
+        href="/signup"
+        className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white transition hover:opacity-90"
+        style={{ background: "var(--primary)" }}
+      >
+        Join Free Beta
+        <ArrowRight size={16} strokeWidth={2} />
+      </a>
+    </div>
   );
 }

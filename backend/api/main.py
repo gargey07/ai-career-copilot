@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from core.config import get_settings
-from api.routes import resumes, suggestions, users, admin, unsubscribe, redirect, analytics
+from api.routes import resumes, suggestions, users, admin, unsubscribe, redirect, analytics, auth
 
 # ── Logger Setup ─────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -329,7 +329,8 @@ app.include_router(resumes.router,     prefix="/api/resumes",     tags=["Resumes
 app.include_router(suggestions.router, prefix="/api/suggestions", tags=["Suggestions"])
 app.include_router(users.router,       prefix="/api/users",       tags=["Users"])
 app.include_router(admin.router,       prefix="/api/admin",       tags=["Admin"])
-app.include_router(analytics.router,   prefix="/api/analytics",   tags=["Analytics"])
+app.include_router(analytics.router, prefix="/api/analytics", tags=["analytics"])
+app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
 # No prefix: these are full-page links clicked from an email or dashboard,
 # kept short and stable at the API root rather than nested under /api.
 app.include_router(unsubscribe.router, tags=["Unsubscribe"])

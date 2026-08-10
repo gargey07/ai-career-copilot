@@ -195,7 +195,7 @@ export default function ProfileEditor({ initialProfile, resumeFilePath, onConfir
     setLoading(true);
     setError("");
     try {
-      const res = await fetch(`${API_URL}/api/resumes/confirm`, {
+      const res = await fetch(`${API_URL}/api/resumes/confirm`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...profile, resume_file_path: resumeFilePath, dashboard_token: dashboardToken || "" }),

@@ -237,7 +237,7 @@ function ResumeFeedback({ userId, token, match }: { userId: string; token: strin
   const submit = async (value: "up" | "down", reason = "") => {
     setSubmitting(true);
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/feedback?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/feedback?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ feedback: value, reason }),
@@ -340,7 +340,7 @@ function RetryPdfButton({ userId, token, matchId }: { userId: string; token: str
   const retry = async () => {
     setState("retrying");
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${matchId}/retry-pdf?t=${encodeURIComponent(token)}`, { method: "POST" });
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${matchId}/retry-pdf?t=${encodeURIComponent(token)}`, { credentials: "include", method: "POST" });
       setState(res.ok ? "started" : "idle");
     } catch {
       setState("idle");
@@ -380,7 +380,7 @@ function AppliedButton({ userId, token, match }: { userId: string; token: string
     setSaving(true);
     setApplied(next); // optimistic
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/applied?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/applied?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ applied: next }),
@@ -421,7 +421,7 @@ function GenerateResumeButton({ userId, token, matchId }: { userId: string; toke
   const generate = async () => {
     setState("requesting");
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${matchId}/generate-resume?t=${encodeURIComponent(token)}`, { method: "POST" });
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${matchId}/generate-resume?t=${encodeURIComponent(token)}`, { credentials: "include", method: "POST" });
       if (res.status === 429) setState("capped");
       else setState(res.ok ? "started" : "idle");
     } catch {
@@ -470,7 +470,7 @@ function CoverLetterButton({ userId, token, match }: { userId: string; token: st
   const fetchLetter = async (regenerate: boolean) => {
     setState("loading");
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/generate-cover-letter?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/generate-cover-letter?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ regenerate }),
@@ -498,7 +498,7 @@ function CoverLetterButton({ userId, token, match }: { userId: string; token: st
   const persistEdits = async () => {
     if (!letter || letter === serverLetter || !letter.trim()) return;
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/cover-letter?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/cover-letter?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: letter }),
@@ -624,7 +624,7 @@ function ApplicationStatusSelect({ userId, token, match }: { userId: string; tok
     setStatus(next);
     setSaving(true);
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/application-status?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/application-status?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: next }),
@@ -666,7 +666,7 @@ function NotRelevant({ userId, token, match }: { userId: string; token: string; 
   const submit = async (reason: string) => {
     setSubmitting(true);
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/job-feedback?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/job-feedback?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason }),
@@ -855,7 +855,7 @@ function AnalyzeButton({ userId, token, matchId, onResult }: {
   const analyze = async () => {
     setState("loading");
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${matchId}/analyze?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${matchId}/analyze?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
@@ -902,7 +902,7 @@ function SaveButton({ userId, token, match, compact }: { userId: string; token: 
     setSaved(next); // optimistic — revert on failure
     setBusy(true);
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/save?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/save?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ saved: next }),
@@ -943,7 +943,7 @@ function NotesEditor({ userId, token, match }: { userId: string; token: string; 
     if (text.trim() === savedText.trim()) return;
     setState("saving");
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/notes?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/notes?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text }),
@@ -1003,7 +1003,7 @@ function RegenerateResumeButton({ userId, token, matchId }: { userId: string; to
   const regenerate = async () => {
     setState("requesting");
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${matchId}/generate-resume?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${matchId}/generate-resume?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ regenerate: true }),
@@ -1052,7 +1052,7 @@ function FitCheckModal({ userId, token, match, evaluation, onClose, onEvalChange
   const rerun = async () => {
     setRerunState("loading");
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/analyze?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/analyze?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ regenerate: true }),
@@ -1072,7 +1072,7 @@ function FitCheckModal({ userId, token, match, evaluation, onClose, onEvalChange
 
   const skip = async () => {
     try {
-      await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/job-feedback?t=${encodeURIComponent(token)}`, {
+      await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/job-feedback?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ reason: "" }),
@@ -1433,7 +1433,7 @@ function AddJobPanel({ userId, token }: { userId: string; token: string }) {
       if (mode === "link") form.append("url", url.trim());
       if (mode === "text") form.append("text", text);
       if (mode === "screenshot" && file) form.append("image", file);
-      const res = await fetch(`${API_URL}/api/users/${userId}/job-intake/extract?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/job-intake/extract?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
         body: form,
       });
@@ -1462,7 +1462,7 @@ function AddJobPanel({ userId, token }: { userId: string; token: string }) {
     setBusy(true);
     setError("");
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/job-intake/confirm?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/job-intake/confirm?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1715,7 +1715,7 @@ function DigestTimePicker({
   async function save(time: string) {
     setSaving(true);
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/preferences?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/preferences?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ preferred_digest_time: time }),
@@ -1813,7 +1813,7 @@ async function fetchDashboardWithRetry(
       if (res.status < 500) break; // real error (e.g. 404) — retrying won't help
     } catch (e: any) {
       if (e instanceof TokenRejectedError) throw e;
-      // fetch() threw — network-level failure (server unreachable/restarting)
+      // fetch() threw — network-level failure (server unreachable/restarting, { credentials: "include" })
       lastError = new Error(e.message || "Failed to load dashboard.");
     }
   }
@@ -1877,7 +1877,7 @@ function RequestLinkForm() {
     if (!email.trim()) return;
     setState("sending");
     try {
-      await fetch(`${API_URL}/api/users/request-dashboard-link`, {
+      await fetch(`${API_URL}/api/users/request-dashboard-link`, { credentials: "include",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: email.trim() }),
@@ -1929,7 +1929,7 @@ function DownloadPlainResumeButton({ userId, token }: { userId: string; token: s
     setLoading(true);
     setError("");
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/resume/plain-download?t=${encodeURIComponent(token)}`, {
+      const res = await fetch(`${API_URL}/api/users/${userId}/resume/plain-download?t=${encodeURIComponent(token)}`, { credentials: "include",
         method: "POST",
       });
       const data = await res.json().catch(() => ({}));
@@ -2226,6 +2226,18 @@ function DashboardContent() {
     historyByDate.set(j.digest_date, list);
   }
   const historyDates = Array.from(historyByDate.keys()).sort().reverse().slice(0, 5);
+  
+  const handleLogout = async () => {
+    try {
+      await fetch(`${API_URL}/api/auth/logout`, { method: "POST", credentials: "include" });
+    } catch (e) {
+      console.error("Logout error", e);
+    }
+    // Clear local storage profile
+    localStorage.removeItem("copilot_profile");
+    window.location.href = "/";
+  };
+
   const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().split("T")[0];
   const historyLabel = (d: string) =>
     d === yesterday
@@ -2242,7 +2254,10 @@ function DashboardContent() {
               <div className="text-sm font-medium" style={{ color: "var(--text)" }}>{user.name}</div>
               <div className="text-xs" style={{ color: "var(--text-muted)" }}>{user.email}</div>
             </div>
-            <div style={{ borderLeft: "1px solid var(--border)", height: "24px" }} />
+                        <div style={{ borderLeft: "1px solid var(--border)", height: "24px" }} />
+            <button onClick={handleLogout} className="text-sm font-medium hover:underline" style={{ color: "var(--text-muted)" }}>
+              Log Out
+            </button>
             <ThemeToggle />
           </div>
         </div>
@@ -2382,7 +2397,7 @@ function DashboardContent() {
                 const next = e.target.checked;
                 setHideUnknownExp(next);
                 // Persist so future matching + the digest honor it too.
-                fetch(`${API_URL}/api/users/${user.id}/preferences?t=${encodeURIComponent(token)}`, {
+                fetch(`${API_URL}/api/users/${user.id}/preferences?t=${encodeURIComponent(token)}`, { credentials: "include",
                   method: "PATCH",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ hide_unknown_experience: next }),

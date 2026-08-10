@@ -42,7 +42,8 @@ ALLOWED_JOB_REASONS = {
 }
 
 
-def _require_dashboard_token(user_id: str, t: str) -> None:
+def _require_dashboard_token(user_id: str, t: str, request: Request | None = None) -> None:
+    t = (request.cookies.get('auth_token') if request else None) or t
     """401 unless `t` is a valid dashboard token FOR this exact user."""
     token_user = verify_dashboard_token(t or "")
     if token_user is None or token_user != user_id:
@@ -101,9 +102,9 @@ def compute_profile_strength(user: dict) -> int:
 
 
 @router.get("/{user_id}/dashboard")
-async def get_dashboard(user_id: str, t: str = Query("", description="Signed dashboard token")):
+async def get_dashboard(user_id: str, request: Request, t: str = Query("", description="Signed dashboard token")):
     """Return a user's profile summary + their matched jobs for the dashboard."""
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     supabase = get_supabase()
 
     base_fields = (
@@ -200,14 +201,14 @@ async def get_dashboard(user_id: str, t: str = Query("", description="Signed das
 
 
 @router.get("/{user_id}/profile")
-async def get_profile(user_id: str, t: str = Query("", description="Signed dashboard token")):
+async def get_profile(user_id: str, request: Request, t: str = Query("", description="Signed dashboard token")):
     """
     Full editable profile for the /profile edit screen — the Profile
     Strength "Improve" CTA used to dump users back into the signup flow
     with a blank form. Same token gate as the dashboard; saving goes back
     through the existing /resumes/confirm upsert.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     supabase = get_supabase()
 
     base_fields = (
@@ -311,11 +312,11 @@ async def request_dashboard_link(payload: DashboardLinkRequest, request: Request
 
 
 @router.patch("/{user_id}/preferences")
-async def update_preferences(user_id: str, payload: PreferencesUpdate, t: str = Query("")):
+async def update_preferences(user_id: str, payload: PreferencesUpdate, request: Request, t: str = Query("")):
     """Update user preferences: digest time (T-012) and/or the
     hide-unknown-experience toggle. Only the fields the client sent are
     written, so each control updates independently."""
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     supabase = get_supabase()
 
     update: dict = {}
@@ -346,14 +347,14 @@ async def update_preferences(user_id: str, payload: PreferencesUpdate, t: str = 
 
 
 @router.post("/{user_id}/matches/{match_id}/feedback")
-async def submit_match_feedback(user_id: str, match_id: str, payload: FeedbackRequest, t: str = Query("")):
+async def submit_match_feedback(user_id: str, match_id: str, payload: FeedbackRequest, request: Request, t: str = Query("")):
     """
     Thumbs up/down on a generated resume — the cheapest real learning
     signal in the beta (docs/BETA_PRODUCT_LOG.md experiment #2). Verifies
     the match actually belongs to this user before writing, so one
     dashboard link can't overwrite another user's feedback.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     if payload.feedback not in ALLOWED_FEEDBACK:
         raise HTTPException(400, "Feedback must be 'up' or 'down'.")
     if payload.reason not in ALLOWED_REASONS:
@@ -378,13 +379,13 @@ async def submit_match_feedback(user_id: str, match_id: str, payload: FeedbackRe
 
 
 @router.post("/{user_id}/matches/{match_id}/job-feedback")
-async def submit_job_feedback(user_id: str, match_id: str, payload: JobFeedbackRequest, t: str = Query("")):
+async def submit_job_feedback(user_id: str, match_id: str, payload: JobFeedbackRequest, request: Request, t: str = Query("")):
     """
     "This job isn't relevant to me" — a JOB-fit signal (distinct from the
     resume thumbs above). core/matcher.py reads these rows to exclude the
     same company and demote similar titles in future matching.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     if payload.reason not in ALLOWED_JOB_REASONS:
         raise HTTPException(400, "Unrecognized reason.")
 
@@ -406,14 +407,14 @@ async def submit_job_feedback(user_id: str, match_id: str, payload: JobFeedbackR
 
 
 @router.post("/{user_id}/matches/{match_id}/applied")
-async def mark_applied(user_id: str, match_id: str, payload: AppliedRequest, t: str = Query("")):
+async def mark_applied(user_id: str, match_id: str, payload: AppliedRequest, request: Request, t: str = Query("")):
     """
     User-asserted "I applied to this job" — the honest version of the
     Applications metric (docs/PRODUCT_STRATEGY_BETA.md: never display
     numbers we can't back). Toggling off reverts to 'emailed' (a safe,
     already-progressed state) rather than trying to reconstruct history.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     supabase = get_supabase()
     owns = supabase.table("user_jobs").select("id").eq("id", match_id).eq("user_id", user_id).execute()
     if not owns.data:
@@ -486,7 +487,7 @@ async def generate_resume_on_demand(
     on-demand bonus, counted from rows that actually have resume text today.
     A regenerate consumes the same daily allowance — it's a real AI call.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     regenerate = bool(payload and payload.regenerate)
     supabase = get_supabase()
 
@@ -532,14 +533,14 @@ async def generate_resume_on_demand(
 
 
 @router.post("/{user_id}/matches/{match_id}/generate-cover-letter")
-async def generate_cover_letter_on_demand(user_id: str, match_id: str, payload: CoverLetterRequest, t: str = Query("")):
+async def generate_cover_letter_on_demand(user_id: str, match_id: str, payload: CoverLetterRequest, request: Request, t: str = Query("")):
     """
     On-demand cover letter for a specific job — never automatic (a full
     extra AI call per match; docs/PRODUCT_STRATEGY_BETA.md keeps costs
     honest). Returns the existing letter unless regenerate=true; capped
     per user per day.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     supabase = get_supabase()
 
     owns = (
@@ -591,13 +592,13 @@ async def generate_cover_letter_on_demand(user_id: str, match_id: str, payload: 
 
 
 @router.patch("/{user_id}/matches/{match_id}/application-status")
-async def update_application_status(user_id: str, match_id: str, payload: ApplicationStatusRequest, t: str = Query("")):
+async def update_application_status(user_id: str, match_id: str, payload: ApplicationStatusRequest, request: Request, t: str = Query("")):
     """
     User-asserted application progress (applied → interviewing → offer /
     rejected). Same honesty rule as the Applied button: we only ever show
     what the user themselves told us, never inferred pipeline stages.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     status = (payload.status or "").strip()
     if status not in ALLOWED_APPLICATION_STATUSES:
         raise HTTPException(400, "Unrecognized status.")
@@ -621,7 +622,7 @@ async def update_application_status(user_id: str, match_id: str, payload: Applic
 
 
 @router.post("/{user_id}/matches/{match_id}/retry-pdf")
-async def retry_pdf(user_id: str, match_id: str, background_tasks: BackgroundTasks, t: str = Query("")):
+async def retry_pdf(user_id: str, match_id: str, background_tasks: BackgroundTasks, request: Request, t: str = Query("")):
     """
     TICKET-020: the "Retry" button shown when a resume's PDF failed to
     generate (never leave a permanent 'Resume generating…' with no way
@@ -630,7 +631,7 @@ async def retry_pdf(user_id: str, match_id: str, background_tasks: BackgroundTas
     cheap and fixes infra failures (Chromium crash/timeout/upload) without
     burning another Gemini call.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     supabase = get_supabase()
     owns = (
         supabase.table("user_jobs")
@@ -710,7 +711,7 @@ async def job_intake_extract(
     structured draft for the user to REVIEW. Writes nothing to the
     database — the user hasn't confirmed anything yet.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
 
     if not check_budget(f"job_analysis_{user_id}", settings.job_analyses_per_user_daily):
         raise HTTPException(429, _JOB_ANALYSIS_BUDGET_MSG)
@@ -799,14 +800,14 @@ class JobConfirmRequest(BaseModel):
 
 
 @router.post("/{user_id}/job-intake/confirm")
-async def job_intake_confirm(user_id: str, payload: JobConfirmRequest, t: str = Query("")):
+async def job_intake_confirm(user_id: str, payload: JobConfirmRequest, request: Request, t: str = Query("")):
     """
     Step 2 of add-a-job: the user has reviewed/corrected the extracted
     details. Store the job + match, run the recruiter analysis, and hand
     back the verdict — the Generate Resume / Cover Letter CTAs then use
     the returned match_id against the existing endpoints.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
 
     title = (payload.title or "").strip()
     description = (payload.description or "").strip()
@@ -912,14 +913,14 @@ class AnalyzeRequest(BaseModel):
 
 
 @router.post("/{user_id}/matches/{match_id}/analyze")
-async def analyze_match(user_id: str, match_id: str, payload: AnalyzeRequest, t: str = Query("")):
+async def analyze_match(user_id: str, match_id: str, payload: AnalyzeRequest, request: Request, t: str = Query("")):
     """
     On-demand recruiter analysis for a pipeline-found match. The pipeline
     only evaluates the top few matches it generates resumes for — this
     lets the user ask "should I apply?" about any other job on their
     dashboard BEFORE spending a resume generation on it.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     supabase = get_supabase()
 
     owns = (
@@ -962,10 +963,10 @@ class SaveRequest(BaseModel):
 
 
 @router.post("/{user_id}/matches/{match_id}/save")
-async def save_match(user_id: str, match_id: str, payload: SaveRequest, t: str = Query("")):
+async def save_match(user_id: str, match_id: str, payload: SaveRequest, request: Request, t: str = Query("")):
     """Shortlist toggle — users collect jobs first and apply later; this is
     the 'later' bucket. Same user-asserted-only philosophy as Applied."""
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     supabase = get_supabase()
     _require_owned_match(supabase, user_id, match_id)
 
@@ -986,10 +987,10 @@ _MAX_NOTES_CHARS = 2000
 
 
 @router.patch("/{user_id}/matches/{match_id}/notes")
-async def update_notes(user_id: str, match_id: str, payload: NotesRequest, t: str = Query("")):
+async def update_notes(user_id: str, match_id: str, payload: NotesRequest, request: Request, t: str = Query("")):
     """The user's own memory on a job ('recruiter contacted me', 'need visa
     clarity') — context the AI can't know. Empty text clears the note."""
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     text = (payload.text or "").strip()[:_MAX_NOTES_CHARS]
     supabase = get_supabase()
     _require_owned_match(supabase, user_id, match_id)
@@ -1010,11 +1011,11 @@ _MAX_COVER_LETTER_CHARS = 10_000
 
 
 @router.patch("/{user_id}/matches/{match_id}/cover-letter")
-async def edit_cover_letter(user_id: str, match_id: str, payload: CoverLetterEditRequest, t: str = Query("")):
+async def edit_cover_letter(user_id: str, match_id: str, payload: CoverLetterEditRequest, request: Request, t: str = Query("")):
     """Persist the user's edits to their cover letter — no one sends 100%
     AI-written text, and losing tweaks on every modal close forced them to
     re-edit each time. Regenerate still overwrites with a fresh draft."""
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     text = (payload.text or "").strip()
     if not text:
         raise HTTPException(400, "The letter can't be empty — use Regenerate for a fresh draft instead.")
@@ -1028,12 +1029,12 @@ async def edit_cover_letter(user_id: str, match_id: str, payload: CoverLetterEdi
         raise HTTPException(500, "Couldn't save your edits — try again in a moment.")
     return {"status": "ok"}
 @router.post("/{user_id}/resume/plain-download")
-async def generate_plain_resume(user_id: str, background_tasks: BackgroundTasks, t: str = Query("")):
+async def generate_plain_resume(user_id: str, background_tasks: BackgroundTasks, request: Request, t: str = Query("")):
     """
     On-demand plain resume generation — no AI optimization, just the user's
     base profile formatted into a nice PDF using their chosen template.
     """
-    _require_dashboard_token(user_id, t)
+    _require_dashboard_token(user_id, t, request)
     
     # We will just kick off a background task or run it inline?
     # Because it uses Playwright, running it inline might block if it takes 10s.

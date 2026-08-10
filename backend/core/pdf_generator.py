@@ -237,7 +237,7 @@ def parse_resume_sections(resume_text: str) -> dict:
 
     def flush():
         nonlocal current_lines
-        if current_section == "summary":
+        if current_section == "summary" or (current_section is None and not result["summary"]):
             result["summary"] = " ".join(l for l in current_lines if l.strip())
         elif current_section == "experience":
             result["experience_lines"] = [l for l in current_lines if l.strip()]

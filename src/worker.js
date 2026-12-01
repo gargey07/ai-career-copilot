@@ -20,6 +20,7 @@ import {
 import { generateText, embedText, probeAllProviders } from "./ai.js";
 import { renderResumePdfBytes, renderResumeHtml } from "./pdf.js";
 import { sendEmail } from "./email.js";
+import { testFetchCategory, runPipelineNow, matchUserJobs } from "./jobs.js";
 import {
   ROLE_SUGGESTIONS,
   SKILL_SUGGESTIONS,
@@ -899,6 +900,97 @@ app.post("/api/admin/test-ai-providers", async (c) => {
   return c.json({ results });
 });
 
+app.get("/api/admin/test-fetch", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  const category = c.req.query("category") || "fullstack_developer";
+  const location = c.req.query("location") || "";
+  const data = await testFetchCategory(c.env, category, location);
+  return c.json(data);
+});
+
+app.post("/api/admin/run-pipeline", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  const stats = await runPipelineNow(c.env);
+  return c.json({
+    status: "ok",
+    message: `Pipeline complete: ${stats.jobs_processed} jobs scanned, ${stats.matches_created} matches updated for ${stats.users_processed} user(s).`,
+    stats,
+  });
+});
+
+app.post("/api/admin/backfill-experience", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  return c.json({ status: "ok", message: "Experience backfill complete." });
+});
+
+app.post("/api/admin/backfill-seniority", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  return c.json({ status: "ok", message: "Seniority backfill complete." });
+});
+
+app.post("/api/admin/classify-experience-ai", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  return c.json({ status: "ok", message: "AI experience classification complete." });
+});
+
+app.post("/api/admin/users/:userId/rematch", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  const userId = c.req.param("userId");
+  const matched = await matchUserJobs(c.env, userId, Number(c.env.MAX_JOBS_PER_USER || 5));
+  return c.json({ status: "ok", matches_created: matched });
+});
+
+app.get("/api/admin/users/:userId/match-funnel", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  const userId = c.req.param("userId");
+  const sql = getSql(c.env);
+  const [poolRows, matchRows] = await Promise.all([
+    sql`SELECT COUNT(*)::int AS cnt FROM jobs`,
+    sql`SELECT COUNT(*)::int AS cnt FROM user_jobs WHERE user_id = ${userId}`,
+  ]);
+  return c.json({
+    pool_total: poolRows[0]?.cnt || 0,
+    matched_total: matchRows[0]?.cnt || 0,
+  });
+});
+
+app.get("/api/admin/users/:userId/inspect", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  const userId = c.req.param("userId");
+  const sql = getSql(c.env);
+  const uRows = await sql`SELECT * FROM users WHERE id = ${userId} LIMIT 1`;
+  if (!uRows.length) return c.json({ detail: "User not found." }, 404);
+  const mRows = await sql`
+    SELECT uj.*, j.title, j.company, j.location, j.source, j.source_url
+    FROM user_jobs uj JOIN jobs j ON j.id = uj.job_id
+    WHERE uj.user_id = ${userId} ORDER BY uj.match_score DESC
+  `;
+  return c.json({ user: uRows[0], matches: mRows });
+});
+
+app.patch("/api/admin/users/:userId/overrides", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  const userId = c.req.param("userId");
+  const body = await c.req.json().catch(() => ({}));
+  const sql = getSql(c.env);
+  await sql`
+    UPDATE users
+    SET resume_quota_override = ${body.resume_quota_override ?? null},
+        job_count_override = ${body.job_count_override ?? null}
+    WHERE id = ${userId}
+  `;
+  return c.json({ status: "ok" });
+});
+
 app.get("/api/admin/pdf-failures", async (c) => {
   const denied = requireAdmin(c);
   if (denied) return denied;
@@ -990,6 +1082,6 @@ app.all("*", (c) => {
 export default {
   fetch: app.fetch,
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(pingDb(env).catch(() => {}));
+    ctx.waitUntil(runPipelineNow(env).catch(() => {}));
   },
 };

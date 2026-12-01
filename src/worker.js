@@ -30,6 +30,10 @@ import {
 
 const app = new Hono();
 
+app.onError((err, c) => {
+  return c.json({ detail: String(err?.message || "Internal Server Error") }, 500);
+});
+
 const STOPWORDS = new Set([
   "about", "above", "across", "after", "against", "along", "also", "among", "and",
   "any", "are", "around", "because", "been", "before", "being", "below", "between",
@@ -821,7 +825,7 @@ app.get("/api/admin/overview", async (c) => {
     sql`SELECT COUNT(*)::int AS cnt FROM jobs`,
     sql`SELECT COUNT(*)::int AS delivered, COUNT(applied_at)::int AS applied FROM user_jobs`,
     sql`SELECT service, count FROM api_usage WHERE usage_date = ${today}`,
-    sql`SELECT user_email, type, status, subject, provider, error_message, sent_at FROM email_logs ORDER BY sent_at DESC LIMIT 30`,
+    sql`SELECT email_address AS user_email, type, status, subject, provider, error_message, sent_at FROM email_logs ORDER BY sent_at DESC LIMIT 30`,
     sql`SELECT event, COUNT(*)::int AS cnt FROM funnel_events GROUP BY event`,
   ]);
 

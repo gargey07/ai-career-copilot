@@ -46,7 +46,7 @@ export async function sendEmail(env, { toEmail, subject, html, userId = null, em
   try {
     const sql = getSql(env);
     await sql`
-      INSERT INTO email_logs (user_id, user_email, type, status, subject, provider, error_message)
+      INSERT INTO email_logs (user_id, email_address, type, status, subject, provider, error_message)
       VALUES (${userId}, ${toEmail}, ${emailType}, ${status}, ${subject}, ${provider}, ${errorMsg})
     `;
   } catch {

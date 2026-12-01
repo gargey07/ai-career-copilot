@@ -14,6 +14,8 @@ service_account.json
 dist/
 build/
 .vercel
+.wrangler/
+frontend/out/
 .env*
 !.env*.example
 *.tsbuildinfo

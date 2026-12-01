@@ -60,8 +60,11 @@ app = FastAPI(
 )
 
 # ── CORS ─────────────────────────────────────────────────────────────────────
-VERCEL_TEAM_ORIGIN_REGEX = r"^https://.*gargeypatel123-2282s-projects\.vercel\.app$"
-KNOWN_PRODUCTION_ORIGIN = "https://ai-career-copilot-taupe-five.vercel.app"
+VERCEL_TEAM_ORIGIN_REGEX = r"^https://(.*gargeypatel123-2282s-projects\.vercel\.app|.*gargeypatel123\.workers\.dev)$"
+KNOWN_PRODUCTION_ORIGINS = {
+    "https://ai-career-copilot-taupe-five.vercel.app",
+    "https://ai-career-copilot.gargeypatel123.workers.dev",
+}
 
 extra_origins = [
     o for o in [
@@ -74,7 +77,7 @@ extra_origins = [
 allowed_origins = (
     ["*"]
     if settings.is_development
-    else list({KNOWN_PRODUCTION_ORIGIN, *extra_origins})
+    else list(KNOWN_PRODUCTION_ORIGINS | set(extra_origins))
 )
 allow_origin_regex = None if settings.is_development else VERCEL_TEAM_ORIGIN_REGEX
 

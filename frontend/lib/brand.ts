@@ -6,4 +6,4 @@ export const BRAND_TAGLINE = "Wake up to tailored jobs every morning.";
 export const POWERED_BY_NAME = "dctwu.com";
 export const POWERED_BY_URL = "https://dctwu.com";
 export const CONTACT_EMAIL = "gargey@dctwu.com";
-export const SITE_URL = "https://ai-career-copilot-taupe-five.vercel.app";
+export const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://ai-career-copilot.gargeypatel123.workers.dev";

@@ -170,8 +170,8 @@ export async function matchUserJobs(env, userId, limit = 10) {
     await sql`
       INSERT INTO user_jobs (user_id, job_id, match_score, digest_date, status)
       VALUES (${userId}, ${item.job.id}, ${item.score}, ${today}, 'matched')
-      ON CONFLICT (user_id, job_id)
-      DO UPDATE SET match_score = EXCLUDED.match_score, digest_date = EXCLUDED.digest_date
+      ON CONFLICT (user_id, job_id, digest_date)
+      DO UPDATE SET match_score = EXCLUDED.match_score
     `;
     inserted++;
   }

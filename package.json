@@ -1,0 +1,18 @@
+{
+  "name": "ai-career-copilot-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "cd frontend && npm ci && npm run build"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
+    "hono": "^4.13.23",
+    "pdf-lib": "^1.17.1",
+    "unpdf": "^2.2.3"
+  },
+  "devDependencies": {
+    "wrangler": "^4.169.1"
+  }
+}

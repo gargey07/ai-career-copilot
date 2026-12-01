@@ -1,30 +1,991 @@
-const BACKEND_PREFIXES = ["/api/", "/health", "/r/", "/unsubscribe"];
+import { Hono } from "hono";
+import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+import { extractText as extractPdfText, getDocumentProxy } from "unpdf";
+import {
+  getSql,
+  pingDb,
+  saveStoredFile,
+  getStoredFile,
+  deleteStoredPrefix,
+  checkBudget,
+} from "./db.js";
+import {
+  constantTimeEqual,
+  generateDashboardToken,
+  verifyDashboardToken,
+  generateFileToken,
+  verifyFileToken,
+  verifyUnsubscribeToken,
+} from "./auth.js";
+import { generateText, embedText, probeAllProviders } from "./ai.js";
+import { renderResumePdfBytes, renderResumeHtml } from "./pdf.js";
+import { sendEmail } from "./email.js";
+import {
+  ROLE_SUGGESTIONS,
+  SKILL_SUGGESTIONS,
+  TOOL_SUGGESTIONS,
+  CATEGORIES,
+  LOCATION_SUGGESTIONS,
+} from "./suggestions.js";
 
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    const isBackendRoute =
-      url.pathname === "/health" ||
-      url.pathname === "/unsubscribe" ||
-      BACKEND_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
+const app = new Hono();
 
-    if (isBackendRoute) {
-      const origin = (env.BACKEND_ORIGIN || "https://ai-career-copilot-taupe-five.vercel.app").replace(/\/+$/, "");
-      const targetUrl = new URL(url.pathname + url.search, origin);
-      const headers = new Headers(request.headers);
-      headers.set("host", new URL(origin).host);
-      headers.set("x-forwarded-host", url.host);
-      headers.set("x-forwarded-proto", url.protocol.replace(":", ""));
+const STOPWORDS = new Set([
+  "about", "above", "across", "after", "against", "along", "also", "among", "and",
+  "any", "are", "around", "because", "been", "before", "being", "below", "between",
+  "both", "build", "building", "but", "can", "company", "could", "day", "days",
+  "degree", "description", "develop", "developing", "each", "either", "ensure",
+  "every", "experience", "for", "from", "full", "good", "great", "have", "having",
+  "help", "her", "here", "his", "how", "ideal", "including", "into", "job", "join",
+  "just", "keep", "know", "knowledge", "large", "like", "looking", "make", "making",
+  "many", "may", "more", "most", "must", "need", "new", "not", "now", "one", "only",
+  "opportunity", "other", "our", "out", "over", "own", "part", "people", "per",
+  "plus", "position", "preferred", "product", "products", "provide", "related",
+  "required", "requirements", "responsibilities", "role", "same", "see", "should",
+  "skills", "some", "strong", "such", "support", "team", "teams", "than", "that",
+  "the", "their", "them", "then", "there", "these", "they", "this", "those",
+  "through", "time", "under", "understanding", "until", "use", "using", "very",
+  "want", "was", "way", "well", "were", "what", "when", "where", "which", "while",
+  "who", "will", "with", "within", "without", "work", "working", "would", "year",
+  "years", "you", "your",
+]);
 
-      const proxied = new Request(targetUrl.toString(), {
-        method: request.method,
-        headers,
-        body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
-        redirect: "manual",
-      });
-      return fetch(proxied);
+function extractJobKeywords(title, description, limit = 24) {
+  const text = `${title || ""} ${title || ""} ${description || ""}`.toLowerCase();
+  const tokens = text.match(/[a-z][a-z0-9+.#-]{1,24}/g) || [];
+  const counts = new Map();
+  for (const raw of tokens) {
+    const clean = raw.replace(/^[.-]+|[.-]+$/g, "");
+    if (clean.length < 2 || STOPWORDS.has(clean) || /^\d+$/.test(clean)) continue;
+    counts.set(clean, (counts.get(clean) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([w]) => w);
+}
+
+function computeKeywordMatch(resumeText, keywords) {
+  if (!keywords.length) return { pct: 75, matched: [], missing: [] };
+  const lower = (resumeText || "").toLowerCase();
+  const matched = keywords.filter((kw) => lower.includes(kw));
+  const missing = keywords.filter((kw) => !lower.includes(kw));
+  const pct = Math.min(99, Math.max(10, Math.round((matched.length / keywords.length) * 100)));
+  return { pct, matched, missing };
+}
+
+function buildResumeTextFromProfile(p) {
+  const basic = p.basic_info || {};
+  const lines = [];
+  if (p.summary) lines.push("SUMMARY", String(p.summary).trim(), "");
+  const exp = Array.isArray(p.work_experience) ? p.work_experience : [];
+  if (exp.length) {
+    lines.push("PROFESSIONAL EXPERIENCE");
+    for (const e of exp) {
+      lines.push(`${e.role || e.title || ""} | ${e.company || ""} | ${e.duration || e.dates || ""}`);
+      for (const b of e.bullets || (e.description ? [e.description] : [])) {
+        if (String(b).trim()) lines.push(`- ${String(b).trim()}`);
+      }
+    }
+    lines.push("");
+  }
+  const projs = Array.isArray(p.projects) ? p.projects : [];
+  if (projs.length) {
+    lines.push("PROJECTS");
+    for (const pr of projs) {
+      lines.push(`${pr.name || pr.title || ""} | ${Array.isArray(pr.tech) ? pr.tech.join(", ") : pr.tech || ""} | ${pr.year || ""}`);
+      if (pr.description) lines.push(`- ${pr.description}`);
+    }
+    lines.push("");
+  }
+  const tools = Array.isArray(p.tools) ? p.tools : [];
+  const skills = Array.isArray(p.skills) ? p.skills : [];
+  if (tools.length || skills.length) {
+    lines.push("SKILLS");
+    if (tools.length) lines.push(`Tools: ${tools.join(", ")}`);
+    if (skills.length) lines.push(`Skills: ${skills.join(", ")}`);
+    lines.push("");
+  }
+  const edu = Array.isArray(p.education) ? p.education : [];
+  if (edu.length) {
+    lines.push("EDUCATION");
+    for (const ed of edu) {
+      lines.push(`${ed.degree || ""} | ${ed.school || ed.institution || ""} | ${ed.year || ""}`);
+    }
+  }
+  if (!lines.length && basic.name) {
+    lines.push("SUMMARY", `${basic.name} — ${p.target_roles?.[0] || "Candidate"}`);
+  }
+  return lines.join("\n").trim();
+}
+
+function computeProfileStrength(u) {
+  const has = (v) => Boolean(String(v || "").trim());
+  const checks = [
+    [20, Boolean(u.resume_file_path)],
+    [10, has(u.summary)],
+    [10, Array.isArray(u.work_experience) && u.work_experience.length > 0],
+    [10, Array.isArray(u.projects) && u.projects.length > 0],
+    [5, Array.isArray(u.education) && u.education.length > 0],
+    [10, Array.isArray(u.skills) && u.skills.length >= 3],
+    [10, Array.isArray(u.target_roles) && u.target_roles.length > 0],
+    [5, Array.isArray(u.tools) && u.tools.length > 0],
+    [5, Array.isArray(u.preferred_locations) && u.preferred_locations.length > 0],
+    [5, has(u.phone) && has(u.location)],
+    [5, has(u.linkedin_url)],
+    [5, has(u.portfolio_url) || has(u.github_url)],
+  ];
+  return checks.reduce((acc, [w, ok]) => acc + (ok ? w : 0), 0);
+}
+
+async function requireDashboardToken(c, userId) {
+  const secret = c.env.APP_SECRET_KEY || "change-me-in-production";
+  const qToken = c.req.query("t") || "";
+  const cookieToken = getCookie(c, "auth_token") || "";
+  for (const cand of [qToken, cookieToken]) {
+    if (cand && (await verifyDashboardToken(secret, cand)) === userId) {
+      return;
+    }
+  }
+  throw new Response(
+    JSON.stringify({ detail: "This link is invalid or has expired — request a fresh dashboard link below." }),
+    { status: 401, headers: { "Content-Type": "application/json" } }
+  );
+}
+
+function requireAdmin(c, tokenOverride) {
+  const expected = (c.env.ADMIN_TOKEN || "").trim();
+  const given = (tokenOverride ?? c.req.query("token") ?? "").trim();
+  if (!expected) return c.json({ detail: "Admin access is disabled." }, 403);
+  if (!constantTimeEqual(given, expected)) return c.json({ detail: "Invalid admin token." }, 403);
+  return null;
+}
+
+function originFromReq(c) {
+  const u = new URL(c.req.url);
+  return (c.env.APP_BASE_URL || `${u.protocol}//${u.host}`).replace(/\/+$/, "");
+}
+
+// ── Health ───────────────────────────────────────────────────────────────────
+app.get("/health", async (c) => {
+  try {
+    await pingDb(c.env);
+    return c.json({ status: "healthy", database: "neon" });
+  } catch (err) {
+    return c.json({ status: "unhealthy", database: "unreachable", detail: String(err?.message || err) }, 503);
+  }
+});
+
+// ── Suggestions ──────────────────────────────────────────────────────────────
+app.get("/api/suggestions/roles", (c) => {
+  const q = (c.req.query("q") || "").toLowerCase();
+  const results = q ? ROLE_SUGGESTIONS.filter((r) => r.toLowerCase().includes(q)) : ROLE_SUGGESTIONS.slice(0, 20);
+  return c.json({ results });
+});
+app.get("/api/suggestions/skills", (c) => {
+  const q = (c.req.query("q") || "").toLowerCase();
+  const results = q ? SKILL_SUGGESTIONS.filter((s) => s.toLowerCase().includes(q)) : SKILL_SUGGESTIONS;
+  return c.json({ results });
+});
+app.get("/api/suggestions/tools", (c) => {
+  const q = (c.req.query("q") || "").toLowerCase();
+  const results = q ? TOOL_SUGGESTIONS.filter((t) => t.toLowerCase().includes(q)) : TOOL_SUGGESTIONS;
+  return c.json({ results });
+});
+app.get("/api/suggestions/categories", (c) => c.json({ categories: CATEGORIES }));
+app.get("/api/suggestions/locations", (c) => {
+  const q = (c.req.query("q") || "").toLowerCase();
+  const results = q ? LOCATION_SUGGESTIONS.filter((l) => l.toLowerCase().includes(q)) : LOCATION_SUGGESTIONS;
+  return c.json({ results });
+});
+app.get("/api/suggestions/locations/validate", (c) => {
+  const loc = (c.req.query("q") || c.req.query("location") || "").trim();
+  return c.json({ valid: Boolean(loc), normalized: loc });
+});
+
+// ── Auth (OTP) ───────────────────────────────────────────────────────────────
+app.post("/api/auth/send-otp", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const email = String(body.email || "").trim().toLowerCase();
+  const generic = { ok: true, message: "If the email is registered, an OTP has been sent." };
+  if (!email || !email.includes("@")) return c.json(generic);
+
+  const sql = getSql(c.env);
+  const rows = await sql`SELECT id, name FROM users WHERE email = ${email} LIMIT 1`;
+  if (!rows.length) return c.json(generic);
+
+  const otp = String(Math.floor(100000 + Math.random() * 900000));
+  const exp = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+  await sql`UPDATE users SET otp_code = ${otp}, otp_expires_at = ${exp} WHERE id = ${rows[0].id}`;
+
+  await sendEmail(c.env, {
+    toEmail: email,
+    userId: rows[0].id,
+    emailType: "otp",
+    subject: `Your AI Career Copilot sign-in code: ${otp}`,
+    html: `<p>Hi ${(rows[0].name || "there").split(" ")[0]},</p><p>Your sign-in code is: <strong style="font-size:20px">${otp}</strong></p><p>This code expires in 15 minutes.</p>`,
+  });
+  return c.json(generic);
+});
+
+app.post("/api/auth/verify-otp", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const email = String(body.email || "").trim().toLowerCase();
+  const otp = String(body.otp || "").trim();
+  if (!email || !otp) return c.json({ detail: "Email and OTP are required." }, 400);
+
+  const sql = getSql(c.env);
+  const rows = await sql`SELECT id, name, otp_code, otp_expires_at FROM users WHERE email = ${email} LIMIT 1`;
+  if (!rows.length || !rows[0].otp_code || !constantTimeEqual(otp, String(rows[0].otp_code))) {
+    return c.json({ detail: "Invalid or expired OTP." }, 401);
+  }
+  if (rows[0].otp_expires_at && new Date(rows[0].otp_expires_at) < new Date()) {
+    return c.json({ detail: "OTP has expired. Request a new one." }, 401);
+  }
+  await sql`UPDATE users SET otp_code = NULL, otp_expires_at = NULL WHERE id = ${rows[0].id}`;
+
+  const token = await generateDashboardToken(c.env.APP_SECRET_KEY || "change-me-in-production", rows[0].id);
+  setCookie(c, "auth_token", token, { httpOnly: true, secure: true, sameSite: "Lax", path: "/", maxAge: 60 * 60 * 24 * 30 });
+  return c.json({ ok: true, user_id: rows[0].id, name: rows[0].name, token });
+});
+
+app.post("/api/auth/logout", (c) => {
+  deleteCookie(c, "auth_token", { path: "/" });
+  return c.json({ ok: true });
+});
+
+// ── Files (Neon stored_files) ────────────────────────────────────────────────
+app.get("/api/files/resumes/*", async (c) => {
+  const filePath = c.req.path.replace(/^\/api\/files\/resumes\//, "");
+  const file = await getStoredFile(c.env, "resumes", filePath);
+  if (!file) return c.json({ detail: "File not found." }, 404);
+  return new Response(file.bytes, {
+    headers: {
+      "Content-Type": file.contentType || "application/pdf",
+      "Content-Disposition": `inline; filename="${filePath.split("/").pop() || "resume.pdf"}"`,
+      "Cache-Control": "public, max-age=3600",
+    },
+  });
+});
+
+app.get("/api/files/resume-uploads/*", async (c) => {
+  const filePath = c.req.path.replace(/^\/api\/files\/resume-uploads\//, "");
+  const tok = c.req.query("token") || "";
+  const ok = await verifyFileToken(c.env.APP_SECRET_KEY || "change-me-in-production", "resume-uploads", filePath, tok);
+  if (!ok) return c.json({ detail: "Invalid or expired file token." }, 403);
+  const file = await getStoredFile(c.env, "resume-uploads", filePath);
+  if (!file) return c.json({ detail: "File not found." }, 404);
+  return new Response(file.bytes, {
+    headers: { "Content-Type": file.contentType || "application/octet-stream" },
+  });
+});
+
+// ── Resumes (Upload, Parse, Preview, Confirm) ────────────────────────────────
+async function parseResumeWithAI(env, rawText) {
+  const prompt = `Extract structured resume data from the text below. Return ONLY valid JSON with keys:
+{
+  "basic_info": {"name": "", "email": "", "phone": "", "location": ""},
+  "summary": "",
+  "work_experience": [{"role": "", "company": "", "duration": "", "bullets": [""]}],
+  "projects": [{"name": "", "tech": [], "year": "", "description": ""}],
+  "education": [{"degree": "", "school": "", "year": ""}],
+  "target_roles": [""],
+  "skills": [""],
+  "tools": [""],
+  "links": {"linkedin": "", "portfolio": "", "github": ""},
+  "confidence_flags": {}
+}
+
+RESUME TEXT:
+${rawText.slice(0, 12000)}`;
+
+  const out = await generateText(env, prompt, 0.1);
+  const jsonMatch = out.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) throw new Error("AI did not return JSON");
+  return JSON.parse(jsonMatch[0]);
+}
+
+app.post("/api/resumes/upload", async (c) => {
+  const form = await c.req.formData().catch(() => null);
+  const file = form?.get("file");
+  if (!file || typeof file.arrayBuffer !== "function") {
+    return c.json({ detail: "Please upload a PDF or TXT/DOCX file." }, 400);
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length > 4 * 1024 * 1024) {
+    return c.json({ detail: "File exceeds 4MB limit." }, 400);
+  }
+
+  const ext = (file.name || "").toLowerCase().endsWith(".pdf") ? "pdf" : "txt";
+  const storagePath = `${crypto.randomUUID()}.${ext}`;
+  await saveStoredFile(c.env, "resume-uploads", storagePath, bytes, file.type || "application/pdf");
+
+  const sql = getSql(c.env);
+  const jobId = crypto.randomUUID();
+  await sql`
+    INSERT INTO resume_parse_jobs (id, source, file_path, status)
+    VALUES (${jobId}, 'file', ${storagePath}, 'processing')
+  `;
+
+  try {
+    let text = "";
+    if (ext === "pdf") {
+      const pdf = await getDocumentProxy(bytes);
+      const extracted = await extractPdfText(pdf, { mergePages: true });
+      text = String(extracted?.text || "");
+    } else {
+      text = new TextDecoder().decode(bytes);
     }
 
-    return env.ASSETS.fetch(request);
+    if (text.trim().length < 40) {
+      await sql`
+        UPDATE resume_parse_jobs
+        SET status = 'failed', error_message = 'This looks like a scanned image with no extractable text — try a text-based PDF, or fill in manually.'
+        WHERE id = ${jobId}
+      `;
+      return c.json({ job_id: jobId, status: "failed" }, 202);
+    }
+
+    const parsed = await parseResumeWithAI(c.env, text);
+    parsed.raw_text = text;
+    await sql`
+      UPDATE resume_parse_jobs
+      SET status = 'done', result = ${JSON.stringify(parsed)}::jsonb
+      WHERE id = ${jobId}
+    `;
+    return c.json({ job_id: jobId, status: "done" }, 202);
+  } catch (err) {
+    await sql`
+      UPDATE resume_parse_jobs
+      SET status = 'failed', error_message = 'Something went wrong parsing your resume. Try again or fill in manually.'
+      WHERE id = ${jobId}
+    `;
+    return c.json({ job_id: jobId, status: "failed" }, 202);
+  }
+});
+
+app.get("/api/resumes/parse-status/:jobId", async (c) => {
+  const sql = getSql(c.env);
+  const rows = await sql`
+    SELECT status, result, error_message, file_path
+    FROM resume_parse_jobs WHERE id = ${c.req.param("jobId")} LIMIT 1
+  `;
+  if (!rows.length) return c.json({ detail: "Parse job not found." }, 404);
+  return c.json(rows[0]);
+});
+
+app.post("/api/resumes/preview", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const templateName = ["professional", "modern", "classic", "minimal"].includes(body.template_name)
+    ? body.template_name
+    : "professional";
+  const basic = body.basic_info || {};
+  const resumeText = buildResumeTextFromProfile(body);
+  const html = renderResumeHtml({
+    userName: basic.name || "Your Name",
+    userEmail: basic.email || "",
+    jobTitle: (body.target_roles || [])[0] || "",
+    resumeText,
+    templateName,
+    userLocation: basic.location || "",
+  });
+  return c.html(html);
+});
+
+app.post("/api/resumes/confirm", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const basic = body.basic_info || {};
+  const email = String(basic.email || "").trim().toLowerCase();
+  if (!email || !email.includes("@")) {
+    return c.json({ detail: "A valid email address is required." }, 400);
+  }
+
+  const sql = getSql(c.env);
+  const resumeText = buildResumeTextFromProfile(body);
+  const expLevel = String(body.experience_level || "entry").toLowerCase();
+  const jobCategory = String(body.job_category || "fullstack_developer");
+  const templateName = ["professional", "modern", "classic", "minimal"].includes(body.resume_template)
+    ? body.resume_template
+    : "professional";
+  const links = body.links || {};
+
+  const rows = await sql`
+    INSERT INTO users (
+      email, name, phone, location, summary, work_experience, projects, education,
+      skills, tools, target_roles, preferred_locations, experience_level, job_category,
+      resume_file_path, resume_text, resume_template, linkedin_url, portfolio_url, github_url, is_active
+    )
+    VALUES (
+      ${email},
+      ${basic.name || "Applicant"},
+      ${basic.phone || ""},
+      ${basic.location || ""},
+      ${body.summary || ""},
+      ${JSON.stringify(body.work_experience || [])}::jsonb,
+      ${JSON.stringify(body.projects || [])}::jsonb,
+      ${JSON.stringify(body.education || [])}::jsonb,
+      ${body.skills || []},
+      ${body.tools || []},
+      ${body.target_roles || []},
+      ${body.preferred_locations || []},
+      ${expLevel},
+      ${jobCategory},
+      ${body.resume_file_path || null},
+      ${resumeText},
+      ${templateName},
+      ${links.linkedin || body.linkedin_url || ""},
+      ${links.portfolio || body.portfolio_url || ""},
+      ${links.github || body.github_url || ""},
+      TRUE
+    )
+    ON CONFLICT (email) DO UPDATE SET
+      name = EXCLUDED.name,
+      phone = EXCLUDED.phone,
+      location = EXCLUDED.location,
+      summary = EXCLUDED.summary,
+      work_experience = EXCLUDED.work_experience,
+      projects = EXCLUDED.projects,
+      education = EXCLUDED.education,
+      skills = EXCLUDED.skills,
+      tools = EXCLUDED.tools,
+      target_roles = EXCLUDED.target_roles,
+      preferred_locations = EXCLUDED.preferred_locations,
+      experience_level = EXCLUDED.experience_level,
+      job_category = EXCLUDED.job_category,
+      resume_file_path = COALESCE(EXCLUDED.resume_file_path, users.resume_file_path),
+      resume_text = EXCLUDED.resume_text,
+      resume_template = EXCLUDED.resume_template,
+      linkedin_url = EXCLUDED.linkedin_url,
+      portfolio_url = EXCLUDED.portfolio_url,
+      github_url = EXCLUDED.github_url,
+      is_active = TRUE
+    RETURNING id, name
+  `;
+
+  const user = rows[0];
+  const token = await generateDashboardToken(c.env.APP_SECRET_KEY || "change-me-in-production", user.id);
+  setCookie(c, "auth_token", token, { httpOnly: true, secure: true, sameSite: "Lax", path: "/", maxAge: 60 * 60 * 24 * 30 });
+
+  return c.json({
+    status: "ok",
+    user_id: user.id,
+    name: user.name,
+    dashboard_token: token,
+    dashboard_url: `/dashboard?t=${encodeURIComponent(token)}`,
+  });
+});
+
+// ── Users & Dashboard ────────────────────────────────────────────────────────
+app.post("/api/users/request-dashboard-link", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const email = String(body.email || "").trim().toLowerCase();
+  const generic = { status: "ok", message: "If that email has an account, your dashboard link is on its way." };
+  if (!email || !email.includes("@")) return c.json(generic);
+
+  const sql = getSql(c.env);
+  const rows = await sql`SELECT id, name FROM users WHERE email = ${email} LIMIT 1`;
+  if (!rows.length) return c.json(generic);
+
+  const token = await generateDashboardToken(c.env.APP_SECRET_KEY || "change-me-in-production", rows[0].id);
+  const link = `${originFromReq(c)}/dashboard?t=${encodeURIComponent(token)}`;
+  await sendEmail(c.env, {
+    toEmail: email,
+    userId: rows[0].id,
+    emailType: "dashboard_link",
+    subject: "Your AI Career Copilot dashboard link",
+    html: `<p>Hi ${(rows[0].name || "there").split(" ")[0]},</p><p>Here is your personal dashboard link:</p><p><a href="${link}">Open my dashboard</a></p>`,
+  });
+  return c.json(generic);
+});
+
+app.get("/api/users/:userId/dashboard", async (c) => {
+  const userId = c.req.param("userId");
+  try {
+    await requireDashboardToken(c, userId);
+  } catch (resp) {
+    return resp;
+  }
+
+  const sql = getSql(c.env);
+  const uRows = await sql`SELECT * FROM users WHERE id = ${userId} LIMIT 1`;
+  if (!uRows.length) return c.json({ detail: "We couldn't find a profile for this link." }, 404);
+  const u = uRows[0];
+
+  const jRows = await sql`
+    SELECT uj.id, uj.match_score, uj.pdf_url, uj.digest_date, uj.status, uj.applied_at,
+           uj.optimized_resume_text, uj.cover_letter_text, uj.feedback, uj.feedback_reason,
+           uj.job_feedback, uj.application_status, uj.match_breakdown, uj.recruiter_eval,
+           uj.saved_at, uj.user_notes,
+           j.id AS j_id, j.title, j.company, j.location, j.is_remote, j.source,
+           j.source_url, j.salary_min, j.salary_max, j.currency,
+           j.required_experience_months, j.seniority_level
+    FROM user_jobs uj
+    JOIN jobs j ON j.id = uj.job_id
+    WHERE uj.user_id = ${userId}
+    ORDER BY uj.match_score DESC
+  `;
+
+  const jobs = jRows.map((r) => ({
+    id: r.id,
+    match_score: r.match_score,
+    pdf_url: r.pdf_url,
+    digest_date: r.digest_date,
+    status: r.status,
+    applied_at: r.applied_at,
+    feedback: r.feedback,
+    feedback_reason: r.feedback_reason,
+    job_feedback: r.job_feedback,
+    application_status: r.application_status,
+    match_breakdown: r.match_breakdown,
+    recruiter_eval: r.recruiter_eval,
+    saved_at: r.saved_at,
+    user_notes: r.user_notes,
+    has_optimized_resume: Boolean(r.optimized_resume_text),
+    has_cover_letter: Boolean(r.cover_letter_text),
+    jobs: {
+      id: r.j_id,
+      title: r.title,
+      company: r.company,
+      location: r.location,
+      is_remote: r.is_remote,
+      source: r.source,
+      source_url: r.source_url,
+      salary_min: r.salary_min,
+      salary_max: r.salary_max,
+      currency: r.currency,
+      required_experience_months: r.required_experience_months,
+      seniority_level: r.seniority_level,
+    },
+  }));
+
+  return c.json({
+    user: {
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      target_roles: u.target_roles || [],
+      profile_strength: computeProfileStrength(u),
+      preferred_digest_time: u.preferred_digest_time,
+      hide_unknown_experience: Boolean(u.hide_unknown_experience),
+    },
+    jobs,
+  });
+});
+
+app.get("/api/users/:userId/profile", async (c) => {
+  const userId = c.req.param("userId");
+  try {
+    await requireDashboardToken(c, userId);
+  } catch (resp) {
+    return resp;
+  }
+  const sql = getSql(c.env);
+  const rows = await sql`SELECT * FROM users WHERE id = ${userId} LIMIT 1`;
+  if (!rows.length) return c.json({ detail: "Profile not found." }, 404);
+  const u = rows[0];
+  return c.json({
+    basic_info: { name: u.name, email: u.email, phone: u.phone, location: u.location },
+    summary: u.summary || "",
+    work_experience: u.work_experience || [],
+    projects: u.projects || [],
+    education: u.education || [],
+    skills: u.skills || [],
+    tools: u.tools || [],
+    target_roles: u.target_roles || [],
+    preferred_locations: u.preferred_locations || [],
+    experience_level: u.experience_level || "entry",
+    job_category: u.job_category || "fullstack_developer",
+    resume_template: u.resume_template || "professional",
+    links: { linkedin: u.linkedin_url || "", portfolio: u.portfolio_url || "", github: u.github_url || "" },
+    resume_file_path: u.resume_file_path,
+  });
+});
+
+app.patch("/api/users/:userId/preferences", async (c) => {
+  const userId = c.req.param("userId");
+  try {
+    await requireDashboardToken(c, userId);
+  } catch (resp) {
+    return resp;
+  }
+  const body = await c.req.json().catch(() => ({}));
+  const sql = getSql(c.env);
+  if (body.preferred_digest_time !== undefined) {
+    await sql`UPDATE users SET preferred_digest_time = ${body.preferred_digest_time} WHERE id = ${userId}`;
+  }
+  if (body.hide_unknown_experience !== undefined) {
+    await sql`UPDATE users SET hide_unknown_experience = ${Boolean(body.hide_unknown_experience)} WHERE id = ${userId}`;
+  }
+  return c.json({ status: "ok" });
+});
+
+app.get("/api/users/:userId/matches/:matchId/resume", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try {
+    await requireDashboardToken(c, userId);
+  } catch (resp) {
+    return resp;
+  }
+  const sql = getSql(c.env);
+  const rows = await sql`
+    SELECT uj.id, uj.optimized_resume_text, uj.match_score, uj.pdf_url, j.title, j.company, j.description
+    FROM user_jobs uj JOIN jobs j ON j.id = uj.job_id
+    WHERE uj.id = ${matchId} AND uj.user_id = ${userId} LIMIT 1
+  `;
+  if (!rows.length) return c.json({ detail: "Match not found." }, 404);
+  const row = rows[0];
+  const uRows = await sql`SELECT resume_text, resume_template FROM users WHERE id = ${userId} LIMIT 1`;
+  const user = uRows[0] || {};
+  const resumeText = row.optimized_resume_text || user.resume_text || "";
+  const keywords = extractJobKeywords(row.title, row.description);
+  const { pct, matched, missing } = computeKeywordMatch(resumeText, keywords);
+
+  return c.json({
+    match_id: matchId,
+    resume_text: resumeText,
+    template_name: user.resume_template || "professional",
+    pdf_url: row.pdf_url,
+    job_title: row.title || "",
+    company: row.company || "",
+    job_keywords: keywords,
+    matched_terms: matched,
+    missing_terms: missing,
+    live_match_score: pct,
+    stored_match_score: row.match_score,
+  });
+});
+
+app.patch("/api/users/:userId/matches/:matchId/resume", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try {
+    await requireDashboardToken(c, userId);
+  } catch (resp) {
+    return resp;
+  }
+  const body = await c.req.json().catch(() => ({}));
+  const text = String(body.resume_text || "").trim().slice(0, 25000);
+  if (!text) return c.json({ detail: "Resume text cannot be empty." }, 400);
+
+  const sql = getSql(c.env);
+  const rows = await sql`
+    SELECT uj.id, j.title, j.company, j.description
+    FROM user_jobs uj JOIN jobs j ON j.id = uj.job_id
+    WHERE uj.id = ${matchId} AND uj.user_id = ${userId} LIMIT 1
+  `;
+  if (!rows.length) return c.json({ detail: "Match not found." }, 404);
+  const job = rows[0];
+
+  const uRows = await sql`SELECT * FROM users WHERE id = ${userId} LIMIT 1`;
+  const u = uRows[0] || {};
+  const chosenTemplate = ["professional", "modern", "classic", "minimal"].includes(body.template_name)
+    ? body.template_name
+    : u.resume_template || "professional";
+
+  const pdfBytes = await renderResumePdfBytes({
+    userName: u.name || "Applicant",
+    userEmail: u.email || "",
+    jobTitle: job.title || "",
+    resumeText: text,
+    templateName: chosenTemplate,
+    targetRole: (u.target_roles || [])[0] || "",
+    userLocation: u.location || "",
+    linkedinUrl: u.linkedin_url || "",
+    portfolioUrl: u.portfolio_url || "",
+    githubUrl: u.github_url || "",
+  });
+
+  const storagePath = `${userId}/${matchId}.pdf`;
+  await saveStoredFile(c.env, "resumes", storagePath, pdfBytes, "application/pdf");
+  const pdfUrl = `${originFromReq(c)}/api/files/resumes/${storagePath}`;
+
+  await sql`
+    UPDATE user_jobs SET optimized_resume_text = ${text}, pdf_url = ${pdfUrl}, status = 'pdf_ready'
+    WHERE id = ${matchId} AND user_id = ${userId}
+  `;
+
+  const keywords = extractJobKeywords(job.title, job.description);
+  const { pct, matched, missing } = computeKeywordMatch(text, keywords);
+  return c.json({ status: "ok", pdf_url: pdfUrl, template_name: chosenTemplate, live_match_score: pct, matched_terms: matched, missing_terms: missing });
+});
+
+app.post("/api/users/:userId/resume/plain-download", async (c) => {
+  const userId = c.req.param("userId");
+  try {
+    await requireDashboardToken(c, userId);
+  } catch (resp) {
+    return resp;
+  }
+  const sql = getSql(c.env);
+  const rows = await sql`SELECT * FROM users WHERE id = ${userId} LIMIT 1`;
+  if (!rows.length || !rows[0].resume_text) {
+    return c.json({ detail: "Make sure your profile has resume text." }, 400);
+  }
+  const u = rows[0];
+  const pdfBytes = await renderResumePdfBytes({
+    userName: u.name || "Applicant",
+    userEmail: u.email || "",
+    resumeText: u.resume_text,
+    templateName: u.resume_template || "professional",
+    targetRole: (u.target_roles || [])[0] || "",
+    userLocation: u.location || "",
+    linkedinUrl: u.linkedin_url || "",
+    portfolioUrl: u.portfolio_url || "",
+    githubUrl: u.github_url || "",
+  });
+  const storagePath = `${userId}/plain.pdf`;
+  await saveStoredFile(c.env, "resumes", storagePath, pdfBytes, "application/pdf");
+  return c.json({ status: "ok", pdf_url: `${originFromReq(c)}/api/files/resumes/${storagePath}` });
+});
+
+// Simple match-action handlers
+app.post("/api/users/:userId/matches/:matchId/save", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const body = await c.req.json().catch(() => ({}));
+  const saved = body.saved !== false;
+  const sql = getSql(c.env);
+  await sql`UPDATE user_jobs SET saved_at = ${saved ? new Date().toISOString() : null} WHERE id = ${matchId} AND user_id = ${userId}`;
+  return c.json({ status: "ok", saved });
+});
+
+app.patch("/api/users/:userId/matches/:matchId/notes", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const body = await c.req.json().catch(() => ({}));
+  const notes = String(body.notes || "").trim().slice(0, 4000) || null;
+  const sql = getSql(c.env);
+  await sql`UPDATE user_jobs SET user_notes = ${notes} WHERE id = ${matchId} AND user_id = ${userId}`;
+  return c.json({ status: "ok", notes });
+});
+
+app.post("/api/users/:userId/matches/:matchId/applied", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const body = await c.req.json().catch(() => ({}));
+  const applied = body.applied !== false;
+  const sql = getSql(c.env);
+  await sql`UPDATE user_jobs SET applied_at = ${applied ? new Date().toISOString() : null}, application_status = ${applied ? "applied" : null} WHERE id = ${matchId} AND user_id = ${userId}`;
+  return c.json({ status: "ok", applied });
+});
+
+app.patch("/api/users/:userId/matches/:matchId/application-status", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const body = await c.req.json().catch(() => ({}));
+  const sql = getSql(c.env);
+  await sql`UPDATE user_jobs SET application_status = ${body.status || null} WHERE id = ${matchId} AND user_id = ${userId}`;
+  return c.json({ status: "ok" });
+});
+
+app.post("/api/users/:userId/matches/:matchId/feedback", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const body = await c.req.json().catch(() => ({}));
+  const sql = getSql(c.env);
+  await sql`UPDATE user_jobs SET feedback = ${body.feedback || null}, feedback_reason = ${body.reason || null} WHERE id = ${matchId} AND user_id = ${userId}`;
+  return c.json({ status: "ok" });
+});
+
+app.post("/api/users/:userId/matches/:matchId/job-feedback", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const body = await c.req.json().catch(() => ({}));
+  const sql = getSql(c.env);
+  await sql`UPDATE user_jobs SET job_feedback = 'not_relevant', job_feedback_reason = ${body.reason || ""} WHERE id = ${matchId} AND user_id = ${userId}`;
+  return c.json({ status: "ok" });
+});
+
+// ── Admin ────────────────────────────────────────────────────────────────────
+app.post("/api/admin/login", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const expectedEmail = (c.env.ADMIN_EMAIL || c.env.FOUNDER_EMAIL || "").trim().toLowerCase();
+  const expectedPw = c.env.ADMIN_PASSWORD || "";
+  const adminToken = c.env.ADMIN_TOKEN || "";
+  if (!adminToken || !expectedPw) return c.json({ detail: "Admin login is not configured." }, 403);
+
+  const emailOk = expectedEmail && constantTimeEqual(String(body.email || "").trim().toLowerCase(), expectedEmail);
+  const pwOk = constantTimeEqual(String(body.password || ""), expectedPw);
+  if (!emailOk || !pwOk) return c.json({ detail: "Invalid email or password." }, 401);
+
+  return c.json({ token: adminToken });
+});
+
+app.get("/api/admin/overview", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+
+  const sql = getSql(c.env);
+  const today = new Date().toISOString().slice(0, 10);
+  const [users, jobsCountRows, matchStatsRows, usageRows, emailLogs, funnelRows] = await Promise.all([
+    sql`SELECT id, name, email, created_at, job_category, experience_level, is_active, resume_file_path FROM users ORDER BY created_at DESC`,
+    sql`SELECT COUNT(*)::int AS cnt FROM jobs`,
+    sql`SELECT COUNT(*)::int AS delivered, COUNT(applied_at)::int AS applied FROM user_jobs`,
+    sql`SELECT service, count FROM api_usage WHERE usage_date = ${today}`,
+    sql`SELECT user_email, type, status, subject, provider, error_message, sent_at FROM email_logs ORDER BY sent_at DESC LIMIT 30`,
+    sql`SELECT event, COUNT(*)::int AS cnt FROM funnel_events GROUP BY event`,
+  ]);
+
+  const usageMap = Object.fromEntries(usageRows.map((r) => [r.service, Number(r.count || 0)]));
+  const funnelMap = Object.fromEntries(funnelRows.map((r) => [r.event, Number(r.cnt || 0)]));
+  const secret = c.env.APP_SECRET_KEY || "change-me-in-production";
+
+  const userRows = await Promise.all(
+    users.map(async (u) => {
+      const m = await sql`
+        SELECT COUNT(*)::int AS total,
+               COUNT(*) FILTER (WHERE digest_date = ${today})::int AS today_cnt,
+               COUNT(pdf_url)::int AS pdfs,
+               COUNT(applied_at)::int AS applied,
+               MAX(digest_date) AS last_digest
+        FROM user_jobs WHERE user_id = ${u.id}
+      `;
+      const stats = m[0] || {};
+      return {
+        id: u.id,
+        name: u.name,
+        email: u.email,
+        joined_at: u.created_at,
+        job_category: u.job_category || "fullstack_developer",
+        experience_level: u.experience_level || "entry",
+        is_active: Boolean(u.is_active),
+        has_resume: Boolean(u.resume_file_path),
+        dashboard_token: await generateDashboardToken(secret, u.id),
+        matches_total: stats.total || 0,
+        matches_today: stats.today_cnt || 0,
+        resumes_ready: stats.pdfs || 0,
+        applied: stats.applied || 0,
+        interviewing: 0,
+        offered: 0,
+        last_digest_date: stats.last_digest || null,
+      };
+    })
+  );
+
+  return c.json({
+    generated_at: new Date().toISOString(),
+    usage_date: today,
+    totals: {
+      users: users.length,
+      active_users: users.filter((u) => u.is_active).length,
+      jobs_in_pool: jobsCountRows[0]?.cnt || 0,
+      matches_delivered: matchStatsRows[0]?.delivered || 0,
+      apply_clicks: matchStatsRows[0]?.applied || 0,
+    },
+    funnel: {
+      signup_started: funnelMap.signup_started || 0,
+      profile_review_reached: funnelMap.profile_review_reached || 0,
+      signup_completed: funnelMap.signup_completed || users.length,
+    },
+    api_usage: [
+      { service: "gemini_generate", label: "Gemini Text", limit: Number(c.env.GEMINI_GENERATE_DAILY_LIMIT || 20), used: usageMap.gemini_generate || 0, failed: usageMap.gemini_fail || 0, key_configured: Boolean(c.env.GEMINI_API_KEY) },
+      { service: "cohere", label: "Cohere Fallback", limit: 500, used: usageMap.cohere || 0, failed: usageMap.cohere_fail || 0, key_configured: Boolean(c.env.COHERE_API_KEY) },
+      { service: "adzuna", label: "Adzuna Jobs", limit: 200, used: usageMap.adzuna || 0, key_configured: Boolean(c.env.ADZUNA_APP_ID && c.env.ADZUNA_APP_KEY) },
+      { service: "resend", label: "Resend Email", limit: Number(c.env.RESEND_DAILY_LIMIT || 100), used: usageMap.resend || 0, key_configured: Boolean(c.env.RESEND_API_KEY) },
+    ],
+    pdf_engine: { configured: "pdf-lib (Cloudflare Workers)", raw_env_length: 7 },
+    users: userRows,
+    email_history: emailLogs,
+  });
+});
+
+app.post("/api/admin/test-ai-providers", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  const results = await probeAllProviders(c.env);
+  return c.json({ results });
+});
+
+app.get("/api/admin/pdf-failures", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  return c.json({ failures: [] });
+});
+
+app.get("/api/admin/suspect-emails", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  return c.json({ suspect: [] });
+});
+
+app.get("/api/admin/jobs", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  const q = `%${(c.req.query("q") || "").trim()}%`;
+  const sql = getSql(c.env);
+  const rows = await sql`
+    SELECT id, title, company, location, source, search_category, collected_at, source_url
+    FROM jobs
+    WHERE title ILIKE ${q} OR COALESCE(company, '') ILIKE ${q}
+    ORDER BY collected_at DESC LIMIT 40
+  `;
+  return c.json({ jobs: rows });
+});
+
+app.delete("/api/admin/users/:userId", async (c) => {
+  const denied = requireAdmin(c);
+  if (denied) return denied;
+  const userId = c.req.param("userId");
+  const sql = getSql(c.env);
+  await deleteStoredPrefix(c.env, "resumes", `${userId}/`);
+  await sql`DELETE FROM user_jobs WHERE user_id = ${userId}`;
+  await sql`DELETE FROM users WHERE id = ${userId}`;
+  return c.json({ status: "ok" });
+});
+
+// ── Redirect, Unsubscribe, Analytics, Cron ───────────────────────────────────
+app.get("/r/:matchId", async (c) => {
+  const matchId = c.req.param("matchId");
+  const sql = getSql(c.env);
+  const rows = await sql`
+    SELECT j.source_url FROM user_jobs uj JOIN jobs j ON j.id = uj.job_id WHERE uj.id = ${matchId} LIMIT 1
+  `;
+  if (!rows.length || !rows[0].source_url) return c.text("Link not found", 404);
+  await sql`UPDATE user_jobs SET applied_at = COALESCE(applied_at, NOW()) WHERE id = ${matchId}`;
+  return c.redirect(rows[0].source_url, 302);
+});
+
+app.get("/unsubscribe", async (c) => {
+  const token = c.req.query("token") || "";
+  const userId = await verifyUnsubscribeToken(c.env.UNSUBSCRIBE_SECRET || c.env.APP_SECRET_KEY || "change-me", token);
+  if (!userId) return c.html("<h2>Invalid unsubscribe link. Email gargey@dctwu.com for help.</h2>", 400);
+  const sql = getSql(c.env);
+  await sql`UPDATE users SET is_active = FALSE WHERE id = ${userId}`;
+  return c.html("<h2>You have been unsubscribed from digest emails.</h2>");
+});
+
+app.post("/api/analytics/track", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    const sql = getSql(c.env);
+    await sql`INSERT INTO funnel_events (event, meta) VALUES (${String(body.event || "visit")}, ${JSON.stringify(body.meta || {})}::jsonb)`;
+  } catch {
+    // best-effort
+  }
+  return c.json({ ok: true });
+});
+
+app.all("/api/cron/tick", async (c) => {
+  const expected = (c.env.CRON_SECRET || "").trim();
+  const auth = (c.req.header("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  const qSecret = c.req.query("secret") || "";
+  if (!expected || (!constantTimeEqual(auth, expected) && !constantTimeEqual(qSecret, expected))) {
+    return c.json({ detail: "Invalid cron secret." }, 401);
+  }
+  await pingDb(c.env);
+  return c.json({ status: "ok", message: "Cron tick acknowledged on Cloudflare Workers." });
+});
+
+// ── Static Assets Fallback ───────────────────────────────────────────────────
+app.all("*", (c) => {
+  if (c.env.ASSETS) {
+    return c.env.ASSETS.fetch(c.req.raw);
+  }
+  return c.text("Not Found", 404);
+});
+
+export default {
+  fetch: app.fetch,
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(pingDb(env).catch(() => {}));
   },
 };

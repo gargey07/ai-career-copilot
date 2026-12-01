@@ -646,7 +646,10 @@ app.get("/api/users/:userId/matches/:matchId/resume", async (c) => {
   `;
   if (!rows.length) return c.json({ detail: "Match not found." }, 404);
   const row = rows[0];
-  const uRows = await sql`SELECT resume_text, resume_template FROM users WHERE id = ${userId} LIMIT 1`;
+  const uRows = await sql`
+    SELECT name, email, resume_text, resume_template, target_roles, location, linkedin_url, portfolio_url, github_url
+    FROM users WHERE id = ${userId} LIMIT 1
+  `;
   const user = uRows[0] || {};
   const resumeText = row.optimized_resume_text || user.resume_text || "";
   const keywords = extractJobKeywords(row.title, row.description);
@@ -664,6 +667,15 @@ app.get("/api/users/:userId/matches/:matchId/resume", async (c) => {
     missing_terms: missing,
     live_match_score: pct,
     stored_match_score: row.match_score,
+    header_info: {
+      user_name: user.name || "Applicant",
+      user_email: user.email || "",
+      target_role: (user.target_roles || [])[0] || row.title || "",
+      user_location: user.location || "",
+      linkedin_url: user.linkedin_url || "",
+      portfolio_url: user.portfolio_url || "",
+      github_url: user.github_url || "",
+    },
   });
 });
 
@@ -692,18 +704,19 @@ app.patch("/api/users/:userId/matches/:matchId/resume", async (c) => {
   const chosenTemplate = ["professional", "modern", "classic", "minimal"].includes(body.template_name)
     ? body.template_name
     : u.resume_template || "professional";
+  const hdr = body.header_overrides || {};
 
   const pdfBytes = await renderResumePdfBytes({
-    userName: u.name || "Applicant",
-    userEmail: u.email || "",
+    userName: hdr.user_name ?? u.name ?? "Applicant",
+    userEmail: hdr.user_email ?? u.email ?? "",
     jobTitle: job.title || "",
     resumeText: text,
     templateName: chosenTemplate,
-    targetRole: (u.target_roles || [])[0] || "",
-    userLocation: u.location || "",
-    linkedinUrl: u.linkedin_url || "",
-    portfolioUrl: u.portfolio_url || "",
-    githubUrl: u.github_url || "",
+    targetRole: hdr.target_role ?? (u.target_roles || [])[0] ?? "",
+    userLocation: hdr.user_location ?? u.location ?? "",
+    linkedinUrl: hdr.linkedin_url ?? u.linkedin_url ?? "",
+    portfolioUrl: hdr.portfolio_url ?? u.portfolio_url ?? "",
+    githubUrl: hdr.github_url ?? u.github_url ?? "",
   });
 
   const storagePath = `${userId}/${matchId}.pdf`;
@@ -714,6 +727,9 @@ app.patch("/api/users/:userId/matches/:matchId/resume", async (c) => {
     UPDATE user_jobs SET optimized_resume_text = ${text}, pdf_url = ${pdfUrl}, status = 'pdf_ready'
     WHERE id = ${matchId} AND user_id = ${userId}
   `;
+  if (["professional", "modern", "classic", "minimal"].includes(body.template_name)) {
+    await sql`UPDATE users SET resume_template = ${chosenTemplate} WHERE id = ${userId}`;
+  }
 
   const keywords = extractJobKeywords(job.title, job.description);
   const { pct, matched, missing } = computeKeywordMatch(text, keywords);

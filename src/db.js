@@ -15,11 +15,12 @@ export async function pingDb(env) {
 export async function saveStoredFile(env, bucket, path, bytes, contentType = "application/pdf") {
   const sql = getSql(env);
   const b64 = uint8ToBase64(bytes);
+  const sizeBytes = bytes?.byteLength ?? bytes?.length ?? 0;
   await sql`
-    INSERT INTO stored_files (bucket, path, content_type, data)
-    VALUES (${bucket}, ${path}, ${contentType}, decode(${b64}, 'base64'))
+    INSERT INTO stored_files (bucket, path, content_type, data, size_bytes)
+    VALUES (${bucket}, ${path}, ${contentType}, decode(${b64}, 'base64'), ${sizeBytes})
     ON CONFLICT (bucket, path)
-    DO UPDATE SET content_type = EXCLUDED.content_type, data = EXCLUDED.data, created_at = NOW()
+    DO UPDATE SET content_type = EXCLUDED.content_type, data = EXCLUDED.data, size_bytes = EXCLUDED.size_bytes, created_at = NOW()
   `;
 }
 

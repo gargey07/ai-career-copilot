@@ -21,6 +21,9 @@ import {
   Moon,
   Pencil,
   Check,
+  Plus,
+  LayoutTemplate,
+  Eye,
   type LucideIcon,
 } from "lucide-react";
 import { API_URL } from "@/lib/api";
@@ -1945,7 +1948,92 @@ function RequestLinkForm() {
   );
 }
 
-// ── Interactive Resume Editor + Live Match % ─────────────────────────────────
+// ── Interactive Resume Editor + Live Template + Missing Skills ─────────────────
+interface ResumeHeaderInfo {
+  user_name: string;
+  user_email: string;
+  target_role: string;
+  user_location: string;
+  linkedin_url: string;
+  portfolio_url: string;
+  github_url: string;
+}
+
+const SECTION_DEFS: { key: string; title: string; aliases: string[] }[] = [
+  { key: "summary", title: "SUMMARY", aliases: ["SUMMARY", "PROFESSIONAL SUMMARY", "PROFILE"] },
+  { key: "experience", title: "PROFESSIONAL EXPERIENCE", aliases: ["PROFESSIONAL EXPERIENCE", "EXPERIENCE", "WORK EXPERIENCE"] },
+  { key: "projects", title: "PROJECTS", aliases: ["PROJECTS", "KEY PROJECTS", "SELECTED PROJECTS"] },
+  { key: "skills", title: "SKILLS", aliases: ["SKILLS", "TECHNICAL SKILLS", "CORE SKILLS"] },
+  { key: "education", title: "EDUCATION", aliases: ["EDUCATION"] },
+  { key: "certifications", title: "CERTIFICATIONS", aliases: ["CERTIFICATIONS", "CERTIFICATES", "ACHIEVEMENTS"] },
+];
+
+const TEMPLATE_META: { id: string; label: string; desc: string; swatch: string }[] = [
+  { id: "professional", label: "Professional", desc: "Serif · Crisp ATS", swatch: "#111827" },
+  { id: "modern", label: "Modern", desc: "Indigo Banner · Sans", swatch: "#1E1B4B" },
+  { id: "classic", label: "Classic", desc: "Centered Serif", swatch: "#374151" },
+  { id: "minimal", label: "Minimal", desc: "Amber Accent · Clean", swatch: "#B45309" },
+];
+
+function parseSectionsFromText(text: string): Record<string, string> {
+  const aliasMap: Record<string, string> = {};
+  for (const s of SECTION_DEFS) {
+    for (const a of s.aliases) aliasMap[a] = s.key;
+  }
+  const buckets: Record<string, string[]> = {
+    summary: [],
+    experience: [],
+    projects: [],
+    skills: [],
+    education: [],
+    certifications: [],
+  };
+  let current = "summary";
+  for (const raw of (text || "").split("\n")) {
+    const upper = raw.trim().toUpperCase().replace(/:$/, "");
+    if (aliasMap[upper]) {
+      current = aliasMap[upper];
+    } else {
+      buckets[current].push(raw);
+    }
+  }
+  const out: Record<string, string> = {};
+  for (const s of SECTION_DEFS) {
+    out[s.key] = buckets[s.key].join("\n").trim();
+  }
+  return out;
+}
+
+function serializeSectionsToText(sections: Record<string, string>): string {
+  const parts: string[] = [];
+  for (const s of SECTION_DEFS) {
+    const val = (sections[s.key] || "").trim();
+    if (val) {
+      parts.push(`${s.title}\n${val}`);
+    }
+  }
+  return parts.join("\n\n");
+}
+
+function appendSkillToResume(text: string, skill: string): string {
+  const clean = skill.trim();
+  if (!clean) return text;
+  const sections = parseSectionsFromText(text);
+  const existing = (sections.skills || "").trim();
+  const lowerExisting = existing.toLowerCase();
+  if (lowerExisting.split(/[,|\n•]/).some((part) => part.trim() === clean.toLowerCase())) {
+    return text;
+  }
+  if (!existing) {
+    sections.skills = clean;
+  } else if (existing.includes("\n") && !existing.includes(",")) {
+    sections.skills = `${existing}\n• ${clean}`;
+  } else {
+    sections.skills = `${existing}, ${clean}`;
+  }
+  return serializeSectionsToText(sections);
+}
+
 function EditResumeButton({ userId, token, match }: { userId: string; token: string; match: UserJob }) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -1953,6 +2041,19 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
   const [resumeText, setResumeText] = useState("");
   const [originalText, setOriginalText] = useState("");
   const [templateName, setTemplateName] = useState("professional");
+  const [editorMode, setEditorMode] = useState<"template" | "text">("template");
+  const [headerInfo, setHeaderInfo] = useState<ResumeHeaderInfo>({
+    user_name: "",
+    user_email: "",
+    target_role: "",
+    user_location: "",
+    linkedin_url: "",
+    portfolio_url: "",
+    github_url: "",
+  });
+  const [originalHeader, setOriginalHeader] = useState<ResumeHeaderInfo | null>(null);
+  const [customSkill, setCustomSkill] = useState("");
+  const [skillNotice, setSkillNotice] = useState("");
   const [keywords, setKeywords] = useState<string[]>([]);
   const [pdfUrl, setPdfUrl] = useState<string | null>(match.pdf_url);
   const [error, setError] = useState("");
@@ -1963,6 +2064,7 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
     setLoading(true);
     setError("");
     setSavedNotice("");
+    setSkillNotice("");
     try {
       const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/resume?t=${encodeURIComponent(token)}`, { credentials: "include" });
       const data = await res.json().catch(() => ({}));
@@ -1972,6 +2074,10 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
       setTemplateName(data.template_name || "professional");
       setKeywords(Array.isArray(data.job_keywords) ? data.job_keywords : []);
       setPdfUrl(data.pdf_url || match.pdf_url);
+      if (data.header_info) {
+        setHeaderInfo(data.header_info);
+        setOriginalHeader(data.header_info);
+      }
     } catch (e: any) {
       setError(e.message || "Couldn't load resume.");
     } finally {
@@ -1990,6 +2096,28 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
   const matchColor = liveMatchPct >= 75 ? "#15803D" : liveMatchPct >= 50 ? "#B45309" : "#B91C1C";
   const matchBarBg = liveMatchPct >= 75 ? "#16A34A" : liveMatchPct >= 50 ? "#F59E0B" : "#EF4444";
 
+  const sections = parseSectionsFromText(resumeText);
+
+  const updateSection = (key: string, value: string) => {
+    const next = { ...sections, [key]: value };
+    setResumeText(serializeSectionsToText(next));
+  };
+
+  const handleAddSkill = (skill: string) => {
+    const clean = skill.trim();
+    if (!clean) return;
+    setResumeText((prev) => appendSkillToResume(prev, clean));
+    setSkillNotice(`Added "${clean}" to Skills`);
+    setTimeout(() => setSkillNotice(""), 2000);
+  };
+
+  const handleManualSkillSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!customSkill.trim()) return;
+    handleAddSkill(customSkill);
+    setCustomSkill("");
+  };
+
   const saveAndDownload = async () => {
     if (!resumeText.trim()) return;
     setSaving(true);
@@ -2000,12 +2128,17 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
         credentials: "include",
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ resume_text: resumeText, template_name: templateName }),
+        body: JSON.stringify({
+          resume_text: resumeText,
+          template_name: templateName,
+          header_overrides: headerInfo,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || "Couldn't save and render PDF.");
       setPdfUrl(data.pdf_url);
       setOriginalText(resumeText);
+      setOriginalHeader(headerInfo);
       setSavedNotice("PDF updated! Opening download…");
       window.dispatchEvent(new Event(REFRESH_EVENT));
       if (data.pdf_url) {
@@ -2017,6 +2150,12 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
       setSaving(false);
     }
   };
+
+  const isModern = templateName === "modern";
+  const isClassic = templateName === "classic";
+  const isMinimal = templateName === "minimal";
+  const isSerif = templateName === "professional" || isClassic;
+  const accentColor = isModern ? "#312E81" : isMinimal ? "#B45309" : "#111827";
 
   return (
     <>
@@ -2032,29 +2171,58 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
 
       {open && (
         <ModalPortal>
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setOpen(false)}>
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-5" onClick={() => setOpen(false)}>
             <div
-              className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-xl shadow-xl overflow-hidden"
+              className="w-full max-w-6xl max-h-[92vh] flex flex-col rounded-xl shadow-2xl overflow-hidden"
               style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text)" }}
               onClick={(e) => e.stopPropagation()}
             >
-              {/* Header + Live Match % */}
-              <div className="px-6 py-4 flex flex-wrap items-center justify-between gap-4" style={{ borderBottom: "1px solid var(--border)" }}>
+              {/* Modal Header + Live Match % */}
+              <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-4" style={{ borderBottom: "1px solid var(--border)" }}>
                 <div>
                   <h3 className="text-base font-bold" style={{ color: "var(--text)" }}>
-                    Edit Resume — {match.jobs.title}
+                    Resume Template Studio — {match.jobs.title}
                   </h3>
                   <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-                    {match.jobs.company} · Changes update your match % live and regenerate your PDF
+                    {match.jobs.company} · Edit directly inside the template, switch templates, or add missing skills with one click
                   </p>
                 </div>
                 <div className="flex items-center gap-3">
+                  {/* View Mode Toggle */}
+                  <div className="inline-flex rounded-lg p-0.5" style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}>
+                    <button
+                      type="button"
+                      onClick={() => setEditorMode("template")}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold transition"
+                      style={{
+                        background: editorMode === "template" ? "var(--surface)" : "transparent",
+                        color: editorMode === "template" ? "var(--text)" : "var(--text-muted)",
+                        boxShadow: editorMode === "template" ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                      }}
+                    >
+                      <Eye size={13} /> Visual Template
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditorMode("text")}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold transition"
+                      style={{
+                        background: editorMode === "text" ? "var(--surface)" : "transparent",
+                        color: editorMode === "text" ? "var(--text)" : "var(--text-muted)",
+                        boxShadow: editorMode === "text" ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                      }}
+                    >
+                      <FileText size={13} /> Plain Text
+                    </button>
+                  </div>
+
+                  {/* Live Match % */}
                   <div className="px-3 py-1.5 rounded-lg" style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}>
                     <div className="flex items-center justify-between gap-3 text-xs font-semibold">
                       <span style={{ color: "var(--text-muted)" }}>Live Match</span>
                       <span style={{ color: matchColor }}>{liveMatchPct}%</span>
                     </div>
-                    <div className="w-28 h-1.5 rounded-full mt-1 overflow-hidden" style={{ background: "var(--border)" }}>
+                    <div className="w-24 h-1.5 rounded-full mt-1 overflow-hidden" style={{ background: "var(--border)" }}>
                       <div className="h-full rounded-full transition-all duration-200" style={{ width: `${liveMatchPct}%`, background: matchBarBg }} />
                     </div>
                   </div>
@@ -2070,41 +2238,170 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
               </div>
 
               {/* Body */}
-              <div className="flex-1 overflow-y-auto p-6 grid grid-cols-1 lg:grid-cols-3 gap-5">
-                <div className="lg:col-span-2 flex flex-col gap-3">
+              <div className="flex-1 overflow-y-auto p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
+                {/* Left: Template Switcher + Interactive Resume Sheet */}
+                <div className="lg:col-span-8 flex flex-col gap-4">
                   {loading ? (
                     <Skeleton className="h-96 w-full" />
                   ) : (
                     <>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <label className="text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-muted)" }}>
-                          Resume Content (Plain Text Sections: SUMMARY, PROFESSIONAL EXPERIENCE, PROJECTS, SKILLS, EDUCATION)
-                        </label>
-                        <select
-                          value={templateName}
-                          onChange={(e) => setTemplateName(e.target.value)}
-                          className="text-xs px-2.5 py-1.5 rounded-md outline-none"
-                          style={{ background: "var(--surface-muted)", border: "1px solid var(--border)", color: "var(--text)" }}
-                        >
-                          <option value="professional">Template: Professional</option>
-                          <option value="modern">Template: Modern</option>
-                          <option value="classic">Template: Classic</option>
-                          <option value="minimal">Template: Minimal</option>
-                        </select>
+                      {/* Template Switcher Bar */}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold mr-1" style={{ color: "var(--text-muted)" }}>
+                          <LayoutTemplate size={14} /> Template:
+                        </span>
+                        {TEMPLATE_META.map((tpl) => {
+                          const active = templateName === tpl.id;
+                          return (
+                            <button
+                              key={tpl.id}
+                              type="button"
+                              onClick={() => setTemplateName(tpl.id)}
+                              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition"
+                              style={{
+                                background: active ? "var(--surface-muted)" : "transparent",
+                                border: active ? `1.5px solid ${tpl.swatch}` : "1px solid var(--border)",
+                                color: "var(--text)",
+                              }}
+                            >
+                              <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: tpl.swatch }} />
+                              <span>{tpl.label}</span>
+                            </button>
+                          );
+                        })}
                       </div>
-                      <textarea
-                        value={resumeText}
-                        onChange={(e) => setResumeText(e.target.value)}
-                        rows={18}
-                        className="w-full rounded-lg p-3.5 text-sm font-mono leading-relaxed outline-none focus:border-[var(--primary)]"
-                        style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)" }}
-                      />
+
+                      {editorMode === "template" ? (
+                        /* Interactive A4-style Resume Template */
+                        <div
+                          className="rounded-lg shadow-md overflow-hidden border"
+                          style={{
+                            background: "#FFFFFF",
+                            color: "#111827",
+                            borderColor: "#E5E7EB",
+                            fontFamily: isSerif ? "Georgia, 'Times New Roman', serif" : "system-ui, -apple-system, sans-serif",
+                          }}
+                        >
+                          {/* Editable Template Header */}
+                          <div
+                            className={`px-7 py-5 ${isClassic ? "text-center" : ""}`}
+                            style={{
+                              background: isModern ? "#1E1B4B" : "#FFFFFF",
+                              color: isModern ? "#FFFFFF" : "#111827",
+                              borderBottom: isModern ? "none" : isMinimal ? "2px solid #B45309" : "1.5px solid #111827",
+                            }}
+                          >
+                            <input
+                              type="text"
+                              value={headerInfo.user_name}
+                              onChange={(e) => setHeaderInfo({ ...headerInfo, user_name: e.target.value })}
+                              placeholder="Your Full Name"
+                              className={`w-full bg-transparent text-xl font-bold outline-none border-b border-transparent focus:border-current/40 ${isClassic ? "text-center" : ""}`}
+                            />
+                            <input
+                              type="text"
+                              value={headerInfo.target_role}
+                              onChange={(e) => setHeaderInfo({ ...headerInfo, target_role: e.target.value })}
+                              placeholder="Target Role / Headline (e.g. Full Stack Developer)"
+                              className={`w-full bg-transparent text-xs mt-1 outline-none border-b border-transparent focus:border-current/40 ${isClassic ? "text-center" : ""}`}
+                              style={{ color: isModern ? "#C7D2FE" : "#4B5563" }}
+                            />
+                            <div className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 mt-2.5 text-[11px] ${isClassic ? "text-center" : ""}`}>
+                              <input
+                                type="text"
+                                value={headerInfo.user_email}
+                                onChange={(e) => setHeaderInfo({ ...headerInfo, user_email: e.target.value })}
+                                placeholder="Email"
+                                className="bg-transparent outline-none border-b border-dashed border-current/25 focus:border-current px-1 py-0.5"
+                                style={{ color: isModern ? "#E0E7FF" : "#4B5563" }}
+                              />
+                              <input
+                                type="text"
+                                value={headerInfo.user_location}
+                                onChange={(e) => setHeaderInfo({ ...headerInfo, user_location: e.target.value })}
+                                placeholder="Location (e.g. Remote / Bengaluru)"
+                                className="bg-transparent outline-none border-b border-dashed border-current/25 focus:border-current px-1 py-0.5"
+                                style={{ color: isModern ? "#E0E7FF" : "#4B5563" }}
+                              />
+                              <input
+                                type="text"
+                                value={headerInfo.linkedin_url}
+                                onChange={(e) => setHeaderInfo({ ...headerInfo, linkedin_url: e.target.value })}
+                                placeholder="LinkedIn URL"
+                                className="bg-transparent outline-none border-b border-dashed border-current/25 focus:border-current px-1 py-0.5"
+                                style={{ color: isModern ? "#E0E7FF" : "#4B5563" }}
+                              />
+                              <input
+                                type="text"
+                                value={headerInfo.portfolio_url}
+                                onChange={(e) => setHeaderInfo({ ...headerInfo, portfolio_url: e.target.value })}
+                                placeholder="Portfolio URL"
+                                className="bg-transparent outline-none border-b border-dashed border-current/25 focus:border-current px-1 py-0.5"
+                                style={{ color: isModern ? "#E0E7FF" : "#4B5563" }}
+                              />
+                              <input
+                                type="text"
+                                value={headerInfo.github_url}
+                                onChange={(e) => setHeaderInfo({ ...headerInfo, github_url: e.target.value })}
+                                placeholder="GitHub URL"
+                                className="bg-transparent outline-none border-b border-dashed border-current/25 focus:border-current px-1 py-0.5"
+                                style={{ color: isModern ? "#E0E7FF" : "#4B5563" }}
+                              />
+                            </div>
+                          </div>
+
+                          {/* Editable Resume Sections */}
+                          <div className="px-7 py-5 space-y-5">
+                            {SECTION_DEFS.map((sec) => {
+                              const val = sections[sec.key] || "";
+                              const lineCount = Math.max(2, Math.min(12, val.split("\n").length + (val.length > 180 ? 2 : 0)));
+                              return (
+                                <div key={sec.key} className="group">
+                                  <div
+                                    className="flex items-center justify-between pb-1 mb-1.5"
+                                    style={{ borderBottom: `1.5px solid ${accentColor}` }}
+                                  >
+                                    <span
+                                      className="text-xs font-bold tracking-wider uppercase"
+                                      style={{ color: accentColor }}
+                                    >
+                                      {sec.title}
+                                    </span>
+                                    {!val && (
+                                      <span className="text-[10px] text-gray-400">
+                                        Optional — type below to include in PDF
+                                      </span>
+                                    )}
+                                  </div>
+                                  <textarea
+                                    value={val}
+                                    onChange={(e) => updateSection(sec.key, e.target.value)}
+                                    rows={val ? lineCount : 2}
+                                    placeholder={`Add ${sec.title.toLowerCase()} details here...`}
+                                    className="w-full bg-transparent text-[13px] leading-relaxed text-gray-800 outline-none resize-y rounded p-1.5 -mx-1.5 transition hover:bg-gray-50 focus:bg-blue-50/30 focus:ring-1 focus:ring-blue-300"
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ) : (
+                        /* Raw Plain Text Mode */
+                        <textarea
+                          value={resumeText}
+                          onChange={(e) => setResumeText(e.target.value)}
+                          rows={22}
+                          className="w-full rounded-lg p-3.5 text-sm font-mono leading-relaxed outline-none focus:border-[var(--primary)]"
+                          style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)" }}
+                        />
+                      )}
                     </>
                   )}
                 </div>
 
-                {/* Live Keyword Coach */}
-                <div className="space-y-4">
+                {/* Right: Live Keyword Coach + One-Click & Manual Missing Skills */}
+                <div className="lg:col-span-4 space-y-4">
+                  {/* Matched Keywords */}
                   <div className="rounded-lg p-4" style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}>
                     <div className="text-xs font-semibold uppercase tracking-wide mb-2" style={{ color: "#15803D" }}>
                       Matched Keywords ({matchedTerms.length})
@@ -2122,39 +2419,93 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
                     </div>
                   </div>
 
-                  <div className="rounded-lg p-4" style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}>
-                    <div className="text-xs font-semibold uppercase tracking-wide mb-2" style={{ color: "#B45309" }}>
-                      Missing from Job ({missingTerms.length})
+                  {/* Missing Skills — One-Click Add + Manual Entry */}
+                  <div className="rounded-lg p-4 space-y-3" style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-semibold uppercase tracking-wide" style={{ color: "#B45309" }}>
+                        Missing Skills ({missingTerms.length})
+                      </div>
+                      {missingTerms.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            let next = resumeText;
+                            for (const kw of missingTerms) next = appendSkillToResume(next, kw);
+                            setResumeText(next);
+                            setSkillNotice(`Added ${missingTerms.length} skills`);
+                            setTimeout(() => setSkillNotice(""), 2000);
+                          }}
+                          className="text-[11px] font-semibold px-2 py-0.5 rounded hover:opacity-80"
+                          style={{ background: "#FEF3C7", color: "#92400E" }}
+                        >
+                          + Add all
+                        </button>
+                      )}
                     </div>
-                    <p className="text-xs mb-2" style={{ color: "var(--text-muted)" }}>
-                      Add relevant skills you genuinely have to boost your match %.
+                    <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                      Click any skill to add it directly to your Skills section, or enter one manually below.
                     </p>
                     <div className="flex flex-wrap gap-1.5">
                       {missingTerms.length === 0 ? (
-                        <span className="text-xs" style={{ color: "#15803D" }}>Great coverage!</span>
+                        <span className="text-xs font-medium" style={{ color: "#15803D" }}>Great keyword coverage!</span>
                       ) : (
                         missingTerms.map((kw) => (
-                          <span key={kw} className="px-2 py-0.5 rounded-full text-xs font-medium" style={{ background: "#FEF3C7", color: "#B45309" }}>
-                            {kw}
-                          </span>
+                          <button
+                            key={kw}
+                            type="button"
+                            onClick={() => handleAddSkill(kw)}
+                            title={`Click to add "${kw}" to your resume`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium transition hover:scale-[1.03] active:scale-95 cursor-pointer"
+                            style={{ background: "#FEF3C7", color: "#92400E", border: "1px solid #FDE68A" }}
+                          >
+                            <Plus size={11} /> {kw}
+                          </button>
                         ))
                       )}
                     </div>
+
+                    {/* Manual Skill Entry */}
+                    <form onSubmit={handleManualSkillSubmit} className="pt-2 border-t flex gap-2" style={{ borderColor: "var(--border)" }}>
+                      <input
+                        type="text"
+                        value={customSkill}
+                        onChange={(e) => setCustomSkill(e.target.value)}
+                        placeholder="Add custom skill (e.g. Docker)…"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 rounded-md text-xs outline-none"
+                        style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)" }}
+                      />
+                      <button
+                        type="submit"
+                        disabled={!customSkill.trim()}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
+                        style={{ background: "var(--primary)" }}
+                      >
+                        <Plus size={12} /> Add
+                      </button>
+                    </form>
+                    {skillNotice && (
+                      <div className="text-xs font-medium" style={{ color: "#15803D" }}>
+                        {skillNotice}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
 
               {/* Footer */}
-              <div className="px-6 py-4 flex flex-wrap items-center justify-between gap-3" style={{ borderTop: "1px solid var(--border)" }}>
+              <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3" style={{ borderTop: "1px solid var(--border)" }}>
                 <div className="text-xs">
                   {error && <span style={{ color: "var(--coral)" }}>{error}</span>}
                   {savedNotice && <span style={{ color: "#15803D" }}>{savedNotice}</span>}
                 </div>
                 <div className="flex flex-wrap items-center gap-2.5">
-                  {resumeText !== originalText && (
+                  {(resumeText !== originalText || (originalHeader && JSON.stringify(headerInfo) !== JSON.stringify(originalHeader))) && (
                     <button
                       type="button"
-                      onClick={() => setResumeText(originalText)}
+                      onClick={() => {
+                        setResumeText(originalText);
+                        if (originalHeader) setHeaderInfo(originalHeader);
+                      }}
                       className="px-3.5 py-2 rounded-md text-xs font-semibold transition hover:bg-[var(--surface-muted)]"
                       style={{ border: "1px solid var(--border)", color: "var(--text-muted)" }}
                     >
@@ -2180,7 +2531,7 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
                     style={{ background: "var(--primary)" }}
                   >
                     <Download size={15} />
-                    {saving ? "Rendering PDF…" : "Save & Download PDF"}
+                    {saving ? "Rendering PDF…" : "Save & Generate PDF"}
                   </button>
                 </div>
               </div>

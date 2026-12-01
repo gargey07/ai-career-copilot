@@ -1959,6 +1959,62 @@ interface ResumeHeaderInfo {
   github_url: string;
 }
 
+interface CustomTemplateStyle {
+  name: string;
+  font_style: "serif" | "sans";
+  header_style: "banner" | "centered" | "clean";
+  accent_color: string;
+  header_bg: string;
+  header_text: string;
+}
+
+interface ProjectEntry {
+  title: string;
+  tech: string;
+  description: string;
+  learned: string;
+}
+
+function parseProjectsFromSection(raw: string): ProjectEntry[] {
+  const lines = (raw || "").split("\n").map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return [];
+  const projects: ProjectEntry[] = [];
+  let cur: ProjectEntry | null = null;
+  for (const line of lines) {
+    if (line.includes("|") && !/^[-•▸*]/.test(line)) {
+      if (cur) projects.push(cur);
+      const [title = "", tech = ""] = line.split("|").map((s) => s.trim());
+      cur = { title, tech, description: "", learned: "" };
+    } else if (!cur) {
+      cur = { title: line.replace(/^[-•▸*]\s*/, ""), tech: "", description: "", learned: "" };
+    } else {
+      const clean = line.replace(/^[-•▸*]\s*/, "");
+      if (!cur.description) {
+        cur.description = clean;
+      } else if (!cur.learned) {
+        cur.learned = clean;
+      } else {
+        cur.learned = `${cur.learned}; ${clean}`;
+      }
+    }
+  }
+  if (cur) projects.push(cur);
+  return projects;
+}
+
+function serializeProjectsToSection(items: ProjectEntry[]): string {
+  return items
+    .filter((p) => p.title.trim() || p.description.trim() || p.learned.trim())
+    .map((p) => {
+      const head = [p.title.trim() || "Project", p.tech.trim()].filter(Boolean).join(" | ");
+      const bullets: string[] = [];
+      if (p.description.trim()) bullets.push(`- ${p.description.trim()}`);
+      if (p.learned.trim()) bullets.push(`- Learned/Impact: ${p.learned.trim().replace(/^Learned\/Impact:\s*/i, "")}`);
+      return [head, ...bullets].join("\n");
+    })
+    .join("\n");
+}
+
 const SECTION_DEFS: { key: string; title: string; aliases: string[] }[] = [
   { key: "summary", title: "SUMMARY", aliases: ["SUMMARY", "PROFESSIONAL SUMMARY", "PROFILE"] },
   { key: "experience", title: "PROFESSIONAL EXPERIENCE", aliases: ["PROFESSIONAL EXPERIENCE", "EXPERIENCE", "WORK EXPERIENCE"] },
@@ -2041,6 +2097,11 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
   const [resumeText, setResumeText] = useState("");
   const [originalText, setOriginalText] = useState("");
   const [templateName, setTemplateName] = useState("professional");
+  const [customStyle, setCustomStyle] = useState<CustomTemplateStyle | null>(null);
+  const [uploadingTemplate, setUploadingTemplate] = useState(false);
+  const [showProjectHelper, setShowProjectHelper] = useState(false);
+  const [projectStory, setProjectStory] = useState("");
+  const [projectAiBusy, setProjectAiBusy] = useState(false);
   const [editorMode, setEditorMode] = useState<"template" | "text">("template");
   const [headerInfo, setHeaderInfo] = useState<ResumeHeaderInfo>({
     user_name: "",
@@ -2131,6 +2192,7 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
         body: JSON.stringify({
           resume_text: resumeText,
           template_name: templateName,
+          custom_style: templateName === "custom" ? customStyle : null,
           header_overrides: headerInfo,
         }),
       });
@@ -2151,11 +2213,76 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
     }
   };
 
-  const isModern = templateName === "modern";
-  const isClassic = templateName === "classic";
-  const isMinimal = templateName === "minimal";
-  const isSerif = templateName === "professional" || isClassic;
-  const accentColor = isModern ? "#312E81" : isMinimal ? "#B45309" : "#111827";
+  const isCustom = templateName === "custom" && !!customStyle;
+  const isModern = isCustom ? customStyle.header_style === "banner" : templateName === "modern";
+  const isClassic = isCustom ? customStyle.header_style === "centered" : templateName === "classic";
+  const isMinimal = !isCustom && templateName === "minimal";
+  const isSerif = isCustom ? customStyle.font_style === "serif" : templateName === "professional" || isClassic;
+  const accentColor = isCustom
+    ? customStyle.accent_color
+    : isModern
+    ? "#312E81"
+    : isMinimal
+    ? "#B45309"
+    : "#111827";
+  const headerBg = isCustom && isModern ? customStyle.header_bg : isModern ? "#1E1B4B" : "#FFFFFF";
+  const headerFg = isCustom && isModern ? customStyle.header_text : isModern ? "#FFFFFF" : "#111827";
+  const headerMuted = isModern ? "rgba(255,255,255,0.8)" : "#4B5563";
+
+  const projectItems = parseProjectsFromSection(sections.projects || "");
+  const updateProjects = (nextItems: ProjectEntry[]) => {
+    updateSection("projects", serializeProjectsToSection(nextItems));
+  };
+
+  const handleUploadTemplate = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setUploadingTemplate(true);
+    setError("");
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await fetch(`${API_URL}/api/users/${userId}/resume/extract-template-style?t=${encodeURIComponent(token)}`, {
+        credentials: "include",
+        method: "POST",
+        body: form,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.custom_style) throw new Error(data.detail || "Could not read template style.");
+      setCustomStyle(data.custom_style);
+      setTemplateName("custom");
+      setSavedNotice(`Applied "${data.custom_style.name}" style from your upload!`);
+      setTimeout(() => setSavedNotice(""), 3000);
+    } catch (err: any) {
+      setError(err.message || "Template upload failed.");
+    } finally {
+      setUploadingTemplate(false);
+    }
+  };
+
+  const handlePolishProject = async () => {
+    if (!projectStory.trim()) return;
+    setProjectAiBusy(true);
+    setError("");
+    try {
+      const res = await fetch(`${API_URL}/api/users/${userId}/resume/polish-project?t=${encodeURIComponent(token)}`, {
+        credentials: "include",
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ story: projectStory, job_title: match.jobs.title }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.project) throw new Error(data.detail || "Could not polish project.");
+      updateProjects([...projectItems, data.project]);
+      setProjectStory("");
+      setShowProjectHelper(false);
+    } catch (err: any) {
+      setError(err.message || "AI project helper failed.");
+    } finally {
+      setProjectAiBusy(false);
+    }
+  };
 
   return (
     <>
@@ -2269,6 +2396,36 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
                             </button>
                           );
                         })}
+                        {customStyle && (
+                          <button
+                            type="button"
+                            onClick={() => setTemplateName("custom")}
+                            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition"
+                            style={{
+                              background: templateName === "custom" ? "var(--surface-muted)" : "transparent",
+                              border: templateName === "custom" ? `1.5px solid ${customStyle.accent_color}` : "1px solid var(--border)",
+                              color: "var(--text)",
+                            }}
+                          >
+                            <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: customStyle.accent_color }} />
+                            <span>{customStyle.name}</span>
+                          </button>
+                        )}
+                        <label
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition hover:bg-[var(--surface-muted)]"
+                          style={{ border: "1px dashed var(--border)", color: "var(--primary)" }}
+                          title="Upload a PNG/JPG/PDF of a resume template you like to match its style"
+                        >
+                          <Plus size={13} />
+                          <span>{uploadingTemplate ? "Reading template…" : "Upload Template (Img/PDF)"}</span>
+                          <input
+                            type="file"
+                            accept="image/*,.pdf"
+                            onChange={handleUploadTemplate}
+                            disabled={uploadingTemplate}
+                            className="hidden"
+                          />
+                        </label>
                       </div>
 
                       {editorMode === "template" ? (
@@ -2286,9 +2443,9 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
                           <div
                             className={`px-7 py-5 ${isClassic ? "text-center" : ""}`}
                             style={{
-                              background: isModern ? "#1E1B4B" : "#FFFFFF",
-                              color: isModern ? "#FFFFFF" : "#111827",
-                              borderBottom: isModern ? "none" : isMinimal ? "2px solid #B45309" : "1.5px solid #111827",
+                              background: headerBg,
+                              color: headerFg,
+                              borderBottom: isModern ? "none" : `1.5px solid ${accentColor}`,
                             }}
                           >
                             <input
@@ -2304,7 +2461,7 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
                               onChange={(e) => setHeaderInfo({ ...headerInfo, target_role: e.target.value })}
                               placeholder="Target Role / Headline (e.g. Full Stack Developer)"
                               className={`w-full bg-transparent text-xs mt-1 outline-none border-b border-transparent focus:border-current/40 ${isClassic ? "text-center" : ""}`}
-                              style={{ color: isModern ? "#C7D2FE" : "#4B5563" }}
+                              style={{ color: headerMuted }}
                             />
                             <div className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 mt-2.5 text-[11px] ${isClassic ? "text-center" : ""}`}>
                               <input
@@ -2313,7 +2470,7 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
                                 onChange={(e) => setHeaderInfo({ ...headerInfo, user_email: e.target.value })}
                                 placeholder="Email"
                                 className="bg-transparent outline-none border-b border-dashed border-current/25 focus:border-current px-1 py-0.5"
-                                style={{ color: isModern ? "#E0E7FF" : "#4B5563" }}
+                                style={{ color: headerMuted }}
                               />
                               <input
                                 type="text"
@@ -2321,7 +2478,7 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
                                 onChange={(e) => setHeaderInfo({ ...headerInfo, user_location: e.target.value })}
                                 placeholder="Location (e.g. Remote / Bengaluru)"
                                 className="bg-transparent outline-none border-b border-dashed border-current/25 focus:border-current px-1 py-0.5"
-                                style={{ color: isModern ? "#E0E7FF" : "#4B5563" }}
+                                style={{ color: headerMuted }}
                               />
                               <input
                                 type="text"
@@ -2329,7 +2486,7 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
                                 onChange={(e) => setHeaderInfo({ ...headerInfo, linkedin_url: e.target.value })}
                                 placeholder="LinkedIn URL"
                                 className="bg-transparent outline-none border-b border-dashed border-current/25 focus:border-current px-1 py-0.5"
-                                style={{ color: isModern ? "#E0E7FF" : "#4B5563" }}
+                                style={{ color: headerMuted }}
                               />
                               <input
                                 type="text"
@@ -2337,7 +2494,7 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
                                 onChange={(e) => setHeaderInfo({ ...headerInfo, portfolio_url: e.target.value })}
                                 placeholder="Portfolio URL"
                                 className="bg-transparent outline-none border-b border-dashed border-current/25 focus:border-current px-1 py-0.5"
-                                style={{ color: isModern ? "#E0E7FF" : "#4B5563" }}
+                                style={{ color: headerMuted }}
                               />
                               <input
                                 type="text"
@@ -2345,7 +2502,7 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
                                 onChange={(e) => setHeaderInfo({ ...headerInfo, github_url: e.target.value })}
                                 placeholder="GitHub URL"
                                 className="bg-transparent outline-none border-b border-dashed border-current/25 focus:border-current px-1 py-0.5"
-                                style={{ color: isModern ? "#E0E7FF" : "#4B5563" }}
+                                style={{ color: headerMuted }}
                               />
                             </div>
                           </div>
@@ -2355,6 +2512,168 @@ function EditResumeButton({ userId, token, match }: { userId: string; token: str
                             {SECTION_DEFS.map((sec) => {
                               const val = sections[sec.key] || "";
                               const lineCount = Math.max(2, Math.min(12, val.split("\n").length + (val.length > 180 ? 2 : 0)));
+
+                              if (sec.key === "projects") {
+                                return (
+                                  <div key={sec.key} className="space-y-3">
+                                    <div
+                                      className="flex items-center justify-between pb-1"
+                                      style={{ borderBottom: `1.5px solid ${accentColor}` }}
+                                    >
+                                      <span className="text-xs font-bold tracking-wider uppercase" style={{ color: accentColor }}>
+                                        {sec.title}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setShowProjectHelper((v) => !v)}
+                                        className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded hover:bg-gray-100"
+                                        style={{ color: accentColor }}
+                                      >
+                                        <Plus size={12} /> Add Project
+                                      </button>
+                                    </div>
+
+                                    {/* Optional AI Project Helper ("Tell me about your project") or Manual */}
+                                    {showProjectHelper && (
+                                      <div className="rounded-lg p-3.5 bg-indigo-50/70 border border-indigo-200 space-y-2.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="text-xs font-bold text-indigo-950 inline-flex items-center gap-1.5">
+                                            <Sparkles size={13} className="text-indigo-600" />
+                                            Tell me about your project (optional)
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => setShowProjectHelper(false)}
+                                            className="text-[11px] text-gray-500 hover:text-gray-800"
+                                          >
+                                            Cancel
+                                          </button>
+                                        </div>
+                                        <p className="text-[11px] text-gray-600">
+                                          Describe what you built, what tools you used, and what you learned — AI will format it into your template, or skip AI to fill fields yourself.
+                                        </p>
+                                        <textarea
+                                          value={projectStory}
+                                          onChange={(e) => setProjectStory(e.target.value)}
+                                          rows={3}
+                                          placeholder="e.g. I built an expense tracker using React and Firebase. I learned real-time state sync and chart rendering..."
+                                          className="w-full rounded-md p-2 text-xs bg-white border border-indigo-200 text-gray-900 outline-none focus:border-indigo-500"
+                                        />
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={handlePolishProject}
+                                            disabled={projectAiBusy || !projectStory.trim()}
+                                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold text-white bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50"
+                                          >
+                                            <Sparkles size={12} />
+                                            {projectAiBusy ? "Formatting…" : "Format with AI"}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              updateProjects([
+                                                ...projectItems,
+                                                { title: "", tech: "", description: "", learned: "" },
+                                              ]);
+                                              setShowProjectHelper(false);
+                                            }}
+                                            className="px-3 py-1.5 rounded-md text-xs font-semibold border border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
+                                          >
+                                            Skip AI &amp; Fill Manually
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )}
+
+                                    {projectItems.length === 0 ? (
+                                      <div className="rounded-md border border-dashed border-gray-300 p-3 text-xs text-gray-500 flex items-center justify-between gap-3">
+                                        <span>No projects yet — add one to show how it will appear in your PDF.</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => setShowProjectHelper(true)}
+                                          className="px-2.5 py-1 rounded text-xs font-semibold text-white shrink-0"
+                                          style={{ background: accentColor }}
+                                        >
+                                          + Add Project
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="space-y-3">
+                                        {projectItems.map((proj, idx) => (
+                                          <div key={idx} className="rounded-md p-2.5 border border-gray-200 bg-gray-50/50 space-y-1.5">
+                                            <div className="flex items-start justify-between gap-2">
+                                              <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                                <input
+                                                  type="text"
+                                                  value={proj.title}
+                                                  onChange={(e) => {
+                                                    const copy = [...projectItems];
+                                                    copy[idx] = { ...copy[idx], title: e.target.value };
+                                                    updateProjects(copy);
+                                                  }}
+                                                  placeholder="Project Name (e.g. AI Resume Copilot)"
+                                                  className="bg-transparent text-[13px] font-bold text-gray-900 outline-none border-b border-dashed border-gray-300 focus:border-blue-500 px-1 py-0.5"
+                                                />
+                                                <input
+                                                  type="text"
+                                                  value={proj.tech}
+                                                  onChange={(e) => {
+                                                    const copy = [...projectItems];
+                                                    copy[idx] = { ...copy[idx], tech: e.target.value };
+                                                    updateProjects(copy);
+                                                  }}
+                                                  placeholder="Tech Stack / Link (e.g. React, Node.js)"
+                                                  className="bg-transparent text-[12px] italic text-gray-600 outline-none border-b border-dashed border-gray-300 focus:border-blue-500 px-1 py-0.5"
+                                                />
+                                              </div>
+                                              <button
+                                                type="button"
+                                                onClick={() => updateProjects(projectItems.filter((_, i) => i !== idx))}
+                                                className="text-[11px] text-gray-400 hover:text-red-600 px-1.5 py-0.5"
+                                                title="Remove project"
+                                              >
+                                                Remove
+                                              </button>
+                                            </div>
+                                            <div className="pl-2 space-y-1">
+                                              <div className="flex items-start gap-1.5 text-[12.5px] text-gray-800">
+                                                <span className="mt-0.5 text-gray-400">•</span>
+                                                <input
+                                                  type="text"
+                                                  value={proj.description}
+                                                  onChange={(e) => {
+                                                    const copy = [...projectItems];
+                                                    copy[idx] = { ...copy[idx], description: e.target.value };
+                                                    updateProjects(copy);
+                                                  }}
+                                                  placeholder="What this project does / what you built..."
+                                                  className="flex-1 bg-transparent outline-none border-b border-transparent focus:border-blue-400 py-0.5"
+                                                />
+                                              </div>
+                                              <div className="flex items-start gap-1.5 text-[12.5px] text-gray-800">
+                                                <span className="mt-0.5 text-gray-400">•</span>
+                                                <input
+                                                  type="text"
+                                                  value={proj.learned}
+                                                  onChange={(e) => {
+                                                    const copy = [...projectItems];
+                                                    copy[idx] = { ...copy[idx], learned: e.target.value };
+                                                    updateProjects(copy);
+                                                  }}
+                                                  placeholder="What you learned / key outcome or impact..."
+                                                  className="flex-1 bg-transparent outline-none border-b border-transparent focus:border-blue-400 py-0.5"
+                                                />
+                                              </div>
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              }
+
                               return (
                                 <div key={sec.key} className="group">
                                   <div

@@ -748,7 +748,7 @@ app.patch("/api/users/:userId/matches/:matchId/resume", async (c) => {
 
   const uRows = await sql`SELECT * FROM users WHERE id = ${userId} LIMIT 1`;
   const u = uRows[0] || {};
-  const chosenTemplate = ["professional", "modern", "classic", "minimal"].includes(body.template_name)
+  const chosenTemplate = ["professional", "modern", "classic", "minimal", "custom"].includes(body.template_name)
     ? body.template_name
     : u.resume_template || "professional";
   const hdr = body.header_overrides || {};
@@ -759,6 +759,7 @@ app.patch("/api/users/:userId/matches/:matchId/resume", async (c) => {
     jobTitle: job.title || "",
     resumeText: text,
     templateName: chosenTemplate,
+    customStyle: body.custom_style || null,
     targetRole: hdr.target_role ?? (u.target_roles || [])[0] ?? "",
     userLocation: hdr.user_location ?? u.location ?? "",
     linkedinUrl: hdr.linkedin_url ?? u.linkedin_url ?? "",
@@ -781,6 +782,144 @@ app.patch("/api/users/:userId/matches/:matchId/resume", async (c) => {
   const keywords = extractJobKeywords(job.title, job.description);
   const { pct, matched, missing } = computeKeywordMatch(text, keywords);
   return c.json({ status: "ok", pdf_url: pdfUrl, template_name: chosenTemplate, live_match_score: pct, matched_terms: matched, missing_terms: missing });
+});
+
+app.post("/api/users/:userId/resume/polish-project", async (c) => {
+  const userId = c.req.param("userId");
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const body = await c.req.json().catch(() => ({}));
+  const story = String(body.story || "").trim();
+  const titleHint = String(body.title || "").trim();
+  const techHint = String(body.tech || "").trim();
+  const jobTitle = String(body.job_title || "").trim();
+
+  if (!story && !titleHint) {
+    return c.json({ detail: "Tell us a little about your project first." }, 400);
+  }
+
+  const prompt = `A candidate is describing a project in their own words for their resume${jobTitle ? ` (targeting ${jobTitle})` : ""}.
+Turn their description into a crisp, honest, ATS-friendly resume project entry. Never invent metrics or technologies they didn't mention.
+Return ONLY valid JSON:
+{
+  "title": string (concise project name),
+  "tech": string (comma-separated tools/tech stack mentioned),
+  "description": string (1 crisp bullet describing what the project does and how it was built),
+  "learned": string (1 crisp bullet describing what they learned, solved, or achieved)
+}
+
+Project title hint: ${titleHint || "(none)"}
+Tech hint: ${techHint || "(none)"}
+Candidate's story:
+${story.slice(0, 2000)}`;
+
+  try {
+    const out = await generateText(c.env, prompt, 0.25);
+    const m = out.match(/\{[\s\S]*\}/);
+    if (m) {
+      const parsed = JSON.parse(m[0]);
+      return c.json({
+        status: "ok",
+        project: {
+          title: String(parsed.title || titleHint || "Project").trim(),
+          tech: String(parsed.tech || techHint || "").trim(),
+          description: String(parsed.description || story).trim(),
+          learned: String(parsed.learned || "").trim(),
+        },
+      });
+    }
+  } catch {
+    // fallback below
+  }
+  return c.json({
+    status: "ok",
+    project: {
+      title: titleHint || "Personal Project",
+      tech: techHint,
+      description: story.slice(0, 300),
+      learned: "",
+    },
+  });
+});
+
+app.post("/api/users/:userId/resume/extract-template-style", async (c) => {
+  const userId = c.req.param("userId");
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const form = await c.req.formData().catch(() => null);
+  const file = form?.get("file");
+  if (!file || typeof file.arrayBuffer !== "function") {
+    return c.json({ detail: "Please upload an image (PNG/JPG) or PDF of your preferred resume template." }, 400);
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length > 5 * 1024 * 1024) {
+    return c.json({ detail: "Template file exceeds 5MB limit." }, 400);
+  }
+  const geminiKey = (c.env.GEMINI_API_KEY || "").trim();
+  const mime = file.type || ((file.name || "").toLowerCase().endsWith(".pdf") ? "application/pdf" : "image/png");
+
+  if (geminiKey) {
+    try {
+      const b64 = uint8ToBase64(bytes);
+      const gResp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{
+              parts: [
+                {
+                  text: `Analyze the visual design, typography, colors, and header layout of this resume template. Return ONLY valid JSON:
+{
+  "name": string (short label like "Custom Executive" or "Custom Teal Banner"),
+  "font_style": "serif" | "sans",
+  "header_style": "banner" | "centered" | "clean",
+  "accent_color": string (hex color like "#1E3A8A"),
+  "header_bg": string (hex color, "#FFFFFF" unless it has a colored top banner),
+  "header_text": string (hex color, "#FFFFFF" if dark banner, else "#111827")
+}`,
+                },
+                { inlineData: { mimeType: mime, data: b64 } },
+              ],
+            }],
+            generationConfig: { temperature: 0.1, maxOutputTokens: 300 },
+          }),
+        }
+      );
+      if (gResp.ok) {
+        const gData = await gResp.json();
+        const raw = gData?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+        const m = raw.match(/\{[\s\S]*\}/);
+        if (m) {
+          const parsed = JSON.parse(m[0]);
+          return c.json({
+            status: "ok",
+            custom_style: {
+              name: String(parsed.name || "Custom Template").slice(0, 40),
+              font_style: parsed.font_style === "serif" ? "serif" : "sans",
+              header_style: ["banner", "centered", "clean"].includes(parsed.header_style) ? parsed.header_style : "clean",
+              accent_color: /^#[0-9a-f]{6}$/i.test(parsed.accent_color || "") ? parsed.accent_color : "#1E3A8A",
+              header_bg: /^#[0-9a-f]{6}$/i.test(parsed.header_bg || "") ? parsed.header_bg : "#FFFFFF",
+              header_text: /^#[0-9a-f]{6}$/i.test(parsed.header_text || "") ? parsed.header_text : "#111827",
+            },
+          });
+        }
+      }
+    } catch {
+      // fallback below
+    }
+  }
+
+  return c.json({
+    status: "ok",
+    custom_style: {
+      name: "Custom Style",
+      font_style: "sans",
+      header_style: "banner",
+      accent_color: "#0F766E",
+      header_bg: "#134E4A",
+      header_text: "#FFFFFF",
+    },
+  });
 });
 
 app.post("/api/users/:userId/resume/plain-download", async (c) => {

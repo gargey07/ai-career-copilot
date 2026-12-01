@@ -74,24 +74,34 @@ function wrapText(text, font, size, maxWidth) {
   return lines.length ? lines : [""];
 }
 
+function hexToRgb(hex, fallback) {
+  const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(String(hex || "").trim());
+  if (!m) return fallback;
+  return rgb(parseInt(m[1], 16) / 255, parseInt(m[2], 16) / 255, parseInt(m[3], 16) / 255);
+}
+
 export async function renderResumePdfBytes({
   userName = "Applicant",
   userEmail = "",
   jobTitle = "",
   resumeText = "",
   templateName = "professional",
+  customStyle = null,
   targetRole = "",
   userLocation = "",
   linkedinUrl = "",
   portfolioUrl = "",
   githubUrl = "",
 }) {
-  const style = ["professional", "modern", "classic", "minimal"].includes(templateName)
+  const style = ["professional", "modern", "classic", "minimal", "custom"].includes(templateName)
     ? templateName
     : "professional";
 
   const pdfDoc = await PDFDocument.create();
-  const isSerif = style === "professional" || style === "classic";
+  const isCustom = style === "custom" && customStyle && typeof customStyle === "object";
+  const isSerif = isCustom
+    ? customStyle.font_style === "serif"
+    : style === "professional" || style === "classic";
   const fontRegular = await pdfDoc.embedFont(isSerif ? StandardFonts.TimesRoman : StandardFonts.Helvetica);
   const fontBold = await pdfDoc.embedFont(isSerif ? StandardFonts.TimesRomanBold : StandardFonts.HelveticaBold);
   const fontItalic = await pdfDoc.embedFont(isSerif ? StandardFonts.TimesRomanItalic : StandardFonts.HelveticaOblique);
@@ -102,12 +112,13 @@ export async function renderResumePdfBytes({
   const marginY = 42;
   const contentW = A4_W - marginX * 2;
 
-  const accent =
-    style === "modern"
-      ? rgb(0.19, 0.17, 0.39)
-      : style === "minimal"
-      ? rgb(0.71, 0.33, 0.04)
-      : rgb(0.07, 0.07, 0.07);
+  const accent = isCustom
+    ? hexToRgb(customStyle.accent_color, rgb(0.12, 0.25, 0.54))
+    : style === "modern"
+    ? rgb(0.19, 0.17, 0.39)
+    : style === "minimal"
+    ? rgb(0.71, 0.33, 0.04)
+    : rgb(0.07, 0.07, 0.07);
   const bodyColor = rgb(0.1, 0.12, 0.16);
   const mutedColor = rgb(0.38, 0.42, 0.48);
 
@@ -127,24 +138,54 @@ export async function renderResumePdfBytes({
   const safeName = safeAscii(userName || "Applicant");
   const safeRole = safeAscii(targetRole || jobTitle || "");
 
+  const headerMode = isCustom
+    ? customStyle.header_style || "clean"
+    : style === "modern"
+    ? "banner"
+    : style === "classic"
+    ? "centered"
+    : "clean";
+
   // Header
-  if (style === "modern") {
+  if (headerMode === "banner") {
+    const bannerBg = isCustom ? hexToRgb(customStyle.header_bg, rgb(0.12, 0.11, 0.29)) : rgb(0.12, 0.11, 0.29);
+    const bannerFg = isCustom ? hexToRgb(customStyle.header_text, rgb(1, 1, 1)) : rgb(1, 1, 1);
     const contactLine = contacts.join("  |  ");
     const contactLines = contactLine ? wrapText(contactLine, fontRegular, 9, contentW) : [];
     const bannerH = 44 + (safeRole ? 16 : 0) + contactLines.length * 13;
-    page.drawRectangle({ x: 0, y: A4_H - bannerH, width: A4_W, height: bannerH, color: rgb(0.12, 0.11, 0.29) });
+    page.drawRectangle({ x: 0, y: A4_H - bannerH, width: A4_W, height: bannerH, color: bannerBg });
     let hy = A4_H - 30;
-    page.drawText(safeName, { x: marginX, y: hy, size: 20, font: fontBold, color: rgb(1, 1, 1) });
+    page.drawText(safeName, { x: marginX, y: hy, size: 20, font: fontBold, color: bannerFg });
     hy -= 16;
     if (safeRole) {
-      page.drawText(safeRole.toUpperCase(), { x: marginX, y: hy, size: 10, font: fontRegular, color: rgb(0.84, 0.84, 0.94) });
+      page.drawText(safeRole.toUpperCase(), { x: marginX, y: hy, size: 10, font: fontRegular, color: bannerFg });
       hy -= 14;
     }
     for (const cl of contactLines) {
-      page.drawText(cl, { x: marginX, y: hy, size: 9, font: fontRegular, color: rgb(0.86, 0.86, 0.92) });
+      page.drawText(cl, { x: marginX, y: hy, size: 9, font: fontRegular, color: bannerFg });
       hy -= 12;
     }
     y = A4_H - bannerH - 18;
+  } else if (headerMode === "centered") {
+    const drawCentered = (txt, size, font, color) => {
+      const w = font.widthOfTextAtSize(txt, size);
+      page.drawText(txt, { x: Math.max(marginX, (A4_W - w) / 2), y, size, font, color });
+    };
+    drawCentered(safeName, 19, fontBold, bodyColor);
+    y -= 16;
+    if (safeRole) {
+      drawCentered(safeRole, 10.5, fontItalic, mutedColor);
+      y -= 14;
+    }
+    if (contacts.length) {
+      for (const cl of wrapText(contacts.join("  |  "), fontRegular, 9, contentW)) {
+        drawCentered(cl, 9, fontRegular, mutedColor);
+        y -= 12;
+      }
+    }
+    y -= 4;
+    page.drawLine({ start: { x: marginX, y }, end: { x: A4_W - marginX, y }, thickness: 1, color: accent });
+    y -= 14;
   } else {
     page.drawText(safeName, { x: marginX, y, size: 19, font: fontBold, color: bodyColor });
     y -= 16;

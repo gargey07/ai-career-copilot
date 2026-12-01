@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Response, Request
 from pydantic import BaseModel
 from core.access_token import generate_dashboard_token
 from core.email_sender import _send_email
-from database.supabase_client import get_supabase
+from database.neon_client import get_db
 from core.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -27,8 +27,8 @@ async def send_otp(payload: SendOtpRequest):
     if not email:
         raise HTTPException(400, "Email is required")
         
-    supabase = get_supabase()
-    user_resp = supabase.table("users").select("id").eq("email", email).execute()
+    db = get_db()
+    user_resp = db.table("users").select("id").eq("email", email).execute()
     users = user_resp.data or []
     
     if not users:
@@ -40,7 +40,7 @@ async def send_otp(payload: SendOtpRequest):
     expires_at = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
     
     # Save to database
-    supabase.table("users").update({
+    db.table("users").update({
         "otp_code": code,
         "otp_expires_at": expires_at
     }).eq("id", user_id).execute()
@@ -72,8 +72,8 @@ async def verify_otp(payload: VerifyOtpRequest, response: Response):
     if not email or not code:
         raise HTTPException(400, "Email and code are required")
         
-    supabase = get_supabase()
-    user_resp = supabase.table("users").select("id, name, otp_code, otp_expires_at").eq("email", email).execute()
+    db = get_db()
+    user_resp = db.table("users").select("id, name, otp_code, otp_expires_at").eq("email", email).execute()
     users = user_resp.data or []
     
     if not users:
@@ -96,7 +96,7 @@ async def verify_otp(payload: VerifyOtpRequest, response: Response):
         raise HTTPException(401, "Invalid expiration")
         
     # Clear the OTP
-    supabase.table("users").update({
+    db.table("users").update({
         "otp_code": None,
         "otp_expires_at": None
     }).eq("id", user["id"]).execute()

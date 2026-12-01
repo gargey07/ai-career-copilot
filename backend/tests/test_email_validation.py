@@ -21,7 +21,7 @@ from core.email_validation import suggest_email_fix
 def test_the_actual_production_typo_is_caught_with_suggestion():
     msg = suggest_email_fix("gargeypatel123@gmial.com")
     assert msg is not None
-    assert "gargey@dctwu.com" in msg
+    assert "gargeypatel123@gmail.com" in msg
 
 
 def test_common_typo_domains_rejected():

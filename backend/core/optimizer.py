@@ -17,7 +17,7 @@ from core.config import get_settings
 from core.recruiter import evaluate_match
 from core.skill_maps import expand_skills, match_skills_to_job
 from core.usage_guard import BudgetExceededError
-from database.supabase_client import get_supabase
+from database.neon_client import get_db
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -36,7 +36,7 @@ Rules:
 - Inject relevant keywords from the job description naturally.
 - Rewrite the summary to speak directly to this role and company.
 - In the SKILLS section, use the EXPANDED SKILLS LIST provided — reorder to put the most relevant skills first based on the job description.
-- Keep the same sections: Summary, Experience, Skills, Education.
+- Keep the same sections from the original resume: Summary, Experience, Projects (if present), Skills, Education.
 - Keep it concise — 1 page equivalent of content.
 - Output plain text only — NO markdown, NO asterisks, NO bold markers.
 
@@ -74,6 +74,10 @@ PROFESSIONAL EXPERIENCE
 [Job Title] | [Company] | [Dates if known]
 - [achievement bullet with job-relevant keywords]
 - [achievement bullet]
+
+PROJECTS (include only if original resume has projects)
+[Project Name] | [Tech Stack] | [Year if known]
+- [impact/outcome bullet]
 
 SKILLS
 Tools: [comma-separated, most job-relevant first]
@@ -179,14 +183,14 @@ async def generate_cover_letter(
 RESUME_CACHE_DAYS = 7
 
 
-def _find_recent_resume(supabase, user_id: str, job_id: str, today: str) -> dict | None:
+def _find_recent_resume(db, user_id: str, job_id: str, today: str) -> dict | None:
     """Most recent prior match of the same user+job (within RESUME_CACHE_DAYS)
     that already has generated resume text. Best-effort — any failure just
     means a fresh AI call, never an error."""
     cutoff = (date.today() - timedelta(days=RESUME_CACHE_DAYS)).isoformat()
     try:
         resp = (
-            supabase.table("user_jobs")
+            db.table("user_jobs")
             .select("optimized_resume_text, cover_letter_text, pdf_url")
             .eq("user_id", user_id)
             .eq("job_id", job_id)
@@ -203,18 +207,18 @@ def _find_recent_resume(supabase, user_id: str, job_id: str, today: str) -> dict
         return None
 
 
-def _store_recruiter_eval(supabase, match_id: str, eval_result: dict) -> None:
+def _store_recruiter_eval(db, match_id: str, eval_result: dict) -> None:
     """Persist the eval JSON on the match row. Best-effort — recruiter_eval
     is a new column, and an un-run migration must cost only the stored
     detail, never the gate (the in-memory verdict still applies) or the
     pipeline (same contract as match_breakdown in matcher.py)."""
     try:
-        supabase.table("user_jobs").update({"recruiter_eval": eval_result}).eq("id", match_id).execute()
+        db.table("user_jobs").update({"recruiter_eval": eval_result}).eq("id", match_id).execute()
     except Exception as e:
         logger.info(f"   Couldn't store recruiter_eval ({e}) — run the recruiter_eval column migration.")
 
 
-def _apply_cached_resume(supabase, match_id: str, cached: dict) -> None:
+def _apply_cached_resume(db, match_id: str, cached: dict) -> None:
     """Copy a prior generation onto today's row. The PDF is byte-identical
     for the same user+job, so a cached pdf_url skips the Chromium render
     too (the PDF generator selects on pdf_url IS NULL)."""
@@ -226,10 +230,10 @@ def _apply_cached_resume(supabase, match_id: str, cached: dict) -> None:
     if cached.get("pdf_url"):
         payload["pdf_url"] = cached["pdf_url"]
     try:
-        supabase.table("user_jobs").update({**payload, "cache_hit": True}).eq("id", match_id).execute()
+        db.table("user_jobs").update({**payload, "cache_hit": True}).eq("id", match_id).execute()
     except Exception:
         # cache_hit is a newer column — reuse must work without the migration.
-        supabase.table("user_jobs").update(payload).eq("id", match_id).execute()
+        db.table("user_jobs").update(payload).eq("id", match_id).execute()
 
 
 async def run_optimizer_for_match(user_id: str, match_id: str, force: bool = False) -> bool:
@@ -248,7 +252,7 @@ async def run_optimizer_for_match(user_id: str, match_id: str, force: bool = Fal
     hand back exactly the stale text being replaced) and clears pdf_url so
     a fresh PDF renders over the old one.
     """
-    supabase = get_supabase()
+    db = get_db()
     today = date.today().isoformat()
 
     # recruiter_eval is a newer column — same missing-migration fallback
@@ -258,7 +262,7 @@ async def run_optimizer_for_match(user_id: str, match_id: str, force: bool = Fal
                    "id, job_id, optimized_resume_text"):
         try:
             match_resp = (
-                supabase.table("user_jobs")
+                db.table("user_jobs")
                 .select(fields)
                 .eq("id", match_id)
                 .eq("user_id", user_id)
@@ -274,21 +278,21 @@ async def run_optimizer_for_match(user_id: str, match_id: str, force: bool = Fal
     if match.get("optimized_resume_text") and not force:
         return True  # already generated — nothing to do
 
-    cached = None if force else _find_recent_resume(supabase, user_id, match["job_id"], today)
+    cached = None if force else _find_recent_resume(db, user_id, match["job_id"], today)
     if cached:
         try:
-            _apply_cached_resume(supabase, match_id, cached)
+            _apply_cached_resume(db, match_id, cached)
             logger.info(f"   ♻️  On-demand resume served from cache for match {match_id}")
             return True
         except Exception as e:
             logger.warning(f"   Cache apply failed ({e}) — generating fresh.")
 
-    user_resp = supabase.table("users").select("name, resume_text, skills, tools, job_category, target_roles, experience_level").eq("id", user_id).single().execute()
+    user_resp = db.table("users").select("name, resume_text, skills, tools, job_category, target_roles, experience_level").eq("id", user_id).single().execute()
     user = user_resp.data or {}
     if not user.get("resume_text"):
         return False
 
-    job_resp = supabase.table("jobs").select("title, company, description").eq("id", match["job_id"]).single().execute()
+    job_resp = db.table("jobs").select("title, company, description").eq("id", match["job_id"]).single().execute()
     job = job_resp.data
     if not job:
         return False
@@ -301,7 +305,7 @@ async def run_optimizer_for_match(user_id: str, match_id: str, force: bool = Fal
     if not match.get("recruiter_eval"):
         eval_result = await evaluate_match(user, job)
         if eval_result:
-            _store_recruiter_eval(supabase, match_id, eval_result)
+            _store_recruiter_eval(db, match_id, eval_result)
 
     optimized = await optimize_resume(
         resume_text=user["resume_text"],
@@ -320,7 +324,7 @@ async def run_optimizer_for_match(user_id: str, match_id: str, force: bool = Fal
         # The old PDF was rendered from the old profile — clear it so the
         # PDF step regenerates and the download link can't serve stale text.
         update["pdf_url"] = None
-    supabase.table("user_jobs").update(update).eq("id", match_id).execute()
+    db.table("user_jobs").update(update).eq("id", match_id).execute()
     return True
 
 
@@ -332,16 +336,16 @@ async def run_optimizer_for_user(user_id: str) -> int:
 
     Returns the number of resumes generated.
     """
-    supabase = get_supabase()
+    db = get_db()
     today = date.today().isoformat()
 
     # 1. Get user profile (resume_quota_override is a newer column — degrade
     #    to the global default pre-migration).
     base_fields = "name, resume_text, skills, tools, job_category, target_roles, experience_level"
     try:
-        user_resp = supabase.table("users").select(f"{base_fields}, resume_quota_override").eq("id", user_id).single().execute()
+        user_resp = db.table("users").select(f"{base_fields}, resume_quota_override").eq("id", user_id).single().execute()
     except Exception:
-        user_resp = supabase.table("users").select(base_fields).eq("id", user_id).single().execute()
+        user_resp = db.table("users").select(base_fields).eq("id", user_id).single().execute()
     if not user_resp.data or not user_resp.data.get("resume_text"):
         logger.warning(f"⚠️  User {user_id} has no resume text — skipping AI optimization")
         return 0
@@ -367,7 +371,7 @@ async def run_optimizer_for_user(user_id: str) -> int:
     #    vetoed slot should go to the next-ranked job rather than shrink
     #    the user's resume count for the day.
     matches_resp = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("id, job_id, rank")
         .eq("user_id", user_id)
         .eq("digest_date", today)
@@ -392,10 +396,10 @@ async def run_optimizer_for_user(user_id: str) -> int:
 
         # Reuse a recent generation for the same user+job before spending
         # an AI call (and possibly a Chromium render) on identical output.
-        cached = _find_recent_resume(supabase, user_id, match["job_id"], today)
+        cached = _find_recent_resume(db, user_id, match["job_id"], today)
         if cached:
             try:
-                _apply_cached_resume(supabase, match["id"], cached)
+                _apply_cached_resume(db, match["id"], cached)
                 generated += 1
                 logger.info(f"   ♻️  Reused cached resume for job {match['job_id']} (no AI call)")
                 continue
@@ -403,7 +407,7 @@ async def run_optimizer_for_user(user_id: str) -> int:
                 logger.warning(f"   Cache apply failed ({e}) — generating fresh.")
 
         job_resp = (
-            supabase.table("jobs")
+            db.table("jobs")
             .select("title, company, description")
             .eq("id", match["job_id"])
             .single()
@@ -422,7 +426,7 @@ async def run_optimizer_for_user(user_id: str) -> int:
         # dashboard can show WHY (docs/PRODUCT_STRATEGY_BETA.md).
         eval_result = await evaluate_match(user, job)
         if eval_result:
-            _store_recruiter_eval(supabase, match["id"], eval_result)
+            _store_recruiter_eval(db, match["id"], eval_result)
             if eval_result["verdict"] == "skip":
                 vetoed += 1
                 logger.info(
@@ -457,7 +461,7 @@ async def run_optimizer_for_user(user_id: str) -> int:
                 )
 
             # Update the user_jobs record
-            supabase.table("user_jobs").update({
+            db.table("user_jobs").update({
                 "optimized_resume_text": optimized_resume,
                 "cover_letter_text": cover_letter,
                 "status": "resume_ready",

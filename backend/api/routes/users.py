@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from core.access_token import generate_dashboard_token, verify_dashboard_token
 from core.config import get_settings
 from core.usage_guard import check_budget
-from database.supabase_client import get_supabase
+from database.neon_client import get_db
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -43,14 +43,15 @@ ALLOWED_JOB_REASONS = {
 
 
 def _require_dashboard_token(user_id: str, t: str, request: Request | None = None) -> None:
-    t = (request.cookies.get('auth_token') if request else None) or t
-    """401 unless `t` is a valid dashboard token FOR this exact user."""
-    token_user = verify_dashboard_token(t or "")
-    if token_user is None or token_user != user_id:
-        raise HTTPException(
-            401,
-            "This link is invalid or has expired — request a fresh dashboard link below.",
-        )
+    """401 unless either `t` or the `auth_token` cookie is a valid dashboard token FOR this exact user."""
+    candidates = [t, request.cookies.get("auth_token") if request else None]
+    for candidate in candidates:
+        if candidate and verify_dashboard_token(candidate) == user_id:
+            return
+    raise HTTPException(
+        401,
+        "This link is invalid or has expired — request a fresh dashboard link below.",
+    )
 
 
 class FeedbackRequest(BaseModel):
@@ -102,10 +103,10 @@ def compute_profile_strength(user: dict) -> int:
 
 
 @router.get("/{user_id}/dashboard")
-async def get_dashboard(user_id: str, request: Request, t: str = Query("", description="Signed dashboard token")):
+async def get_dashboard(user_id: str, request: Request = None, t: str = Query("", description="Signed dashboard token")):
     """Return a user's profile summary + their matched jobs for the dashboard."""
     _require_dashboard_token(user_id, t, request)
-    supabase = get_supabase()
+    db = get_db()
 
     base_fields = (
         "id, name, email, target_roles, summary, work_experience, education, "
@@ -124,7 +125,7 @@ async def get_dashboard(user_id: str, request: Request, t: str = Query("", descr
         base_fields,
     ):
         try:
-            user_resp = supabase.table("users").select(fields).eq("id", user_id).execute()
+            user_resp = db.table("users").select(fields).eq("id", user_id).execute()
             break
         except Exception:
             continue
@@ -158,7 +159,7 @@ async def get_dashboard(user_id: str, request: Request, t: str = Query("", descr
                       ""):
             try:
                 jobs_resp = (
-                    supabase.table("user_jobs")
+                    db.table("user_jobs")
                     .select(f"{jobs_fields}{extra}")
                     .eq("user_id", user_id)
                     .order("match_score", desc=True)
@@ -201,7 +202,7 @@ async def get_dashboard(user_id: str, request: Request, t: str = Query("", descr
 
 
 @router.get("/{user_id}/profile")
-async def get_profile(user_id: str, request: Request, t: str = Query("", description="Signed dashboard token")):
+async def get_profile(user_id: str, request: Request = None, t: str = Query("", description="Signed dashboard token")):
     """
     Full editable profile for the /profile edit screen — the Profile
     Strength "Improve" CTA used to dump users back into the signup flow
@@ -209,7 +210,7 @@ async def get_profile(user_id: str, request: Request, t: str = Query("", descrip
     through the existing /resumes/confirm upsert.
     """
     _require_dashboard_token(user_id, t, request)
-    supabase = get_supabase()
+    db = get_db()
 
     base_fields = (
         "id, name, email, phone, location, summary, work_experience, education, "
@@ -225,7 +226,7 @@ async def get_profile(user_id: str, request: Request, t: str = Query("", descrip
         base_fields,
     ):
         try:
-            user_resp = supabase.table("users").select(fields).eq("id", user_id).execute()
+            user_resp = db.table("users").select(fields).eq("id", user_id).execute()
             break
         except Exception:
             continue
@@ -283,9 +284,9 @@ async def request_dashboard_link(payload: DashboardLinkRequest, request: Request
     if not email or "@" not in email:
         return generic
 
-    supabase = get_supabase()
+    db = get_db()
     try:
-        resp = supabase.table("users").select("id, name").eq("email", email).limit(1).execute()
+        resp = db.table("users").select("id, name").eq("email", email).limit(1).execute()
     except Exception as e:
         logger.warning(f"   Dashboard-link lookup failed ({e})")
         return generic
@@ -294,7 +295,7 @@ async def request_dashboard_link(payload: DashboardLinkRequest, request: Request
 
     user = resp.data[0]
     token = generate_dashboard_token(user["id"])
-    frontend = (settings.frontend_url or "https://ai-career-copilot-taupe-five.vercel.app").rstrip("/")
+    frontend = settings.resolved_frontend_url
     link = f"{frontend}/dashboard?t={token}"
     first_name = (user.get("name") or "there").split()[0]
     html = (
@@ -312,12 +313,12 @@ async def request_dashboard_link(payload: DashboardLinkRequest, request: Request
 
 
 @router.patch("/{user_id}/preferences")
-async def update_preferences(user_id: str, payload: PreferencesUpdate, request: Request, t: str = Query("")):
+async def update_preferences(user_id: str, payload: PreferencesUpdate, request: Request = None, t: str = Query("")):
     """Update user preferences: digest time (T-012) and/or the
     hide-unknown-experience toggle. Only the fields the client sent are
     written, so each control updates independently."""
     _require_dashboard_token(user_id, t, request)
-    supabase = get_supabase()
+    db = get_db()
 
     update: dict = {}
     if payload.preferred_digest_time is not None:
@@ -328,7 +329,7 @@ async def update_preferences(user_id: str, payload: PreferencesUpdate, request: 
         return {"status": "ok"}  # nothing to change
 
     try:
-        supabase.table("users").update(update).eq("id", user_id).execute()
+        db.table("users").update(update).eq("id", user_id).execute()
     except Exception as e:
         # hide_unknown_experience is a newer column — retry without it so a
         # pre-migration DB still saves the digest time.
@@ -336,7 +337,7 @@ async def update_preferences(user_id: str, payload: PreferencesUpdate, request: 
             try:
                 slim = {k: v for k, v in update.items() if k != "hide_unknown_experience"}
                 if slim:
-                    supabase.table("users").update(slim).eq("id", user_id).execute()
+                    db.table("users").update(slim).eq("id", user_id).execute()
                 return {"status": "ok", "warning": "experience filter not saved — column not migrated yet"}
             except Exception:
                 pass
@@ -347,7 +348,7 @@ async def update_preferences(user_id: str, payload: PreferencesUpdate, request: 
 
 
 @router.post("/{user_id}/matches/{match_id}/feedback")
-async def submit_match_feedback(user_id: str, match_id: str, payload: FeedbackRequest, request: Request, t: str = Query("")):
+async def submit_match_feedback(user_id: str, match_id: str, payload: FeedbackRequest, request: Request = None, t: str = Query("")):
     """
     Thumbs up/down on a generated resume — the cheapest real learning
     signal in the beta (docs/BETA_PRODUCT_LOG.md experiment #2). Verifies
@@ -360,13 +361,13 @@ async def submit_match_feedback(user_id: str, match_id: str, payload: FeedbackRe
     if payload.reason not in ALLOWED_REASONS:
         raise HTTPException(400, "Unrecognized reason.")
 
-    supabase = get_supabase()
-    owns = supabase.table("user_jobs").select("id").eq("id", match_id).eq("user_id", user_id).execute()
+    db = get_db()
+    owns = db.table("user_jobs").select("id").eq("id", match_id).eq("user_id", user_id).execute()
     if not owns.data:
         raise HTTPException(404, "Match not found.")
 
     try:
-        supabase.table("user_jobs").update({
+        db.table("user_jobs").update({
             "feedback": payload.feedback,
             "feedback_reason": payload.reason or None,
             "feedback_at": datetime.now(timezone.utc).isoformat(),
@@ -379,7 +380,7 @@ async def submit_match_feedback(user_id: str, match_id: str, payload: FeedbackRe
 
 
 @router.post("/{user_id}/matches/{match_id}/job-feedback")
-async def submit_job_feedback(user_id: str, match_id: str, payload: JobFeedbackRequest, request: Request, t: str = Query("")):
+async def submit_job_feedback(user_id: str, match_id: str, payload: JobFeedbackRequest, request: Request = None, t: str = Query("")):
     """
     "This job isn't relevant to me" — a JOB-fit signal (distinct from the
     resume thumbs above). core/matcher.py reads these rows to exclude the
@@ -389,13 +390,13 @@ async def submit_job_feedback(user_id: str, match_id: str, payload: JobFeedbackR
     if payload.reason not in ALLOWED_JOB_REASONS:
         raise HTTPException(400, "Unrecognized reason.")
 
-    supabase = get_supabase()
-    owns = supabase.table("user_jobs").select("id").eq("id", match_id).eq("user_id", user_id).execute()
+    db = get_db()
+    owns = db.table("user_jobs").select("id").eq("id", match_id).eq("user_id", user_id).execute()
     if not owns.data:
         raise HTTPException(404, "Match not found.")
 
     try:
-        supabase.table("user_jobs").update({
+        db.table("user_jobs").update({
             "job_feedback": "not_relevant",
             "job_feedback_reason": payload.reason or None,
         }).eq("id", match_id).execute()
@@ -407,7 +408,7 @@ async def submit_job_feedback(user_id: str, match_id: str, payload: JobFeedbackR
 
 
 @router.post("/{user_id}/matches/{match_id}/applied")
-async def mark_applied(user_id: str, match_id: str, payload: AppliedRequest, request: Request, t: str = Query("")):
+async def mark_applied(user_id: str, match_id: str, payload: AppliedRequest, request: Request = None, t: str = Query("")):
     """
     User-asserted "I applied to this job" — the honest version of the
     Applications metric (docs/PRODUCT_STRATEGY_BETA.md: never display
@@ -415,8 +416,8 @@ async def mark_applied(user_id: str, match_id: str, payload: AppliedRequest, req
     already-progressed state) rather than trying to reconstruct history.
     """
     _require_dashboard_token(user_id, t, request)
-    supabase = get_supabase()
-    owns = supabase.table("user_jobs").select("id").eq("id", match_id).eq("user_id", user_id).execute()
+    db = get_db()
+    owns = db.table("user_jobs").select("id").eq("id", match_id).eq("user_id", user_id).execute()
     if not owns.data:
         raise HTTPException(404, "Match not found.")
 
@@ -426,7 +427,7 @@ async def mark_applied(user_id: str, match_id: str, payload: AppliedRequest, req
         else {"status": "emailed", "applied_at": None}
     )
     try:
-        supabase.table("user_jobs").update(update).eq("id", match_id).execute()
+        db.table("user_jobs").update(update).eq("id", match_id).execute()
     except Exception as e:
         logger.error(f"   Applied write failed for match {match_id}: {e}")
         raise HTTPException(500, "Couldn't save that — try again in a moment.")
@@ -476,23 +477,19 @@ class GenerateResumeRequest(BaseModel):
 async def generate_resume_on_demand(
     user_id: str,
     match_id: str,
-    background_tasks: BackgroundTasks,
     payload: GenerateResumeRequest | None = None,
+    request: Request = None,
     t: str = Query(""),
 ):
     """
-    Per-job "Generate Tailored Resume" — the pipeline only auto-generates
-    for the top few matches; this lets the user pick which OTHER match
-    deserves one. Capped per day at the user's pipeline quota plus a small
-    on-demand bonus, counted from rows that actually have resume text today.
-    A regenerate consumes the same daily allowance — it's a real AI call.
+    Per-job "Generate Tailored Resume" — runs inline for serverless reliability.
     """
     _require_dashboard_token(user_id, t, request)
     regenerate = bool(payload and payload.regenerate)
-    supabase = get_supabase()
+    db = get_db()
 
     owns = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("id, optimized_resume_text, pdf_url")
         .eq("id", match_id)
         .eq("user_id", user_id)
@@ -506,7 +503,7 @@ async def generate_resume_on_demand(
 
     # Daily cap: pipeline quota (or admin override) + on-demand bonus.
     try:
-        user_resp = supabase.table("users").select("resume_quota_override").eq("id", user_id).single().execute()
+        user_resp = db.table("users").select("resume_quota_override").eq("id", user_id).single().execute()
         override = (user_resp.data or {}).get("resume_quota_override")
     except Exception:
         override = None
@@ -515,7 +512,7 @@ async def generate_resume_on_demand(
     from datetime import date as _date
     today = _date.today().isoformat()
     generated_today = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("id, optimized_resume_text")
         .eq("user_id", user_id)
         .eq("digest_date", today)
@@ -528,12 +525,12 @@ async def generate_resume_on_demand(
             "You've used today's tailored-resume allowance — more unlock tomorrow morning.",
         )
 
-    background_tasks.add_task(_generate_resume_task, user_id, match_id, regenerate)
-    return {"status": "started", "message": "Generating your tailored resume — this can take up to a minute."}
+    await _generate_resume_task(user_id, match_id, regenerate)
+    return {"status": "done", "message": "Your tailored resume is ready."}
 
 
 @router.post("/{user_id}/matches/{match_id}/generate-cover-letter")
-async def generate_cover_letter_on_demand(user_id: str, match_id: str, payload: CoverLetterRequest, request: Request, t: str = Query("")):
+async def generate_cover_letter_on_demand(user_id: str, match_id: str, payload: CoverLetterRequest, request: Request = None, t: str = Query("")):
     """
     On-demand cover letter for a specific job — never automatic (a full
     extra AI call per match; docs/PRODUCT_STRATEGY_BETA.md keeps costs
@@ -541,10 +538,10 @@ async def generate_cover_letter_on_demand(user_id: str, match_id: str, payload: 
     per user per day.
     """
     _require_dashboard_token(user_id, t, request)
-    supabase = get_supabase()
+    db = get_db()
 
     owns = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("id, job_id, cover_letter_text")
         .eq("id", match_id)
         .eq("user_id", user_id)
@@ -560,12 +557,12 @@ async def generate_cover_letter_on_demand(user_id: str, match_id: str, payload: 
     if not check_budget(f"cover_letter_{user_id}", settings.cover_letters_per_user_daily):
         raise HTTPException(429, "You've used today's cover-letter allowance — more unlock tomorrow.")
 
-    user_resp = supabase.table("users").select("name, resume_text").eq("id", user_id).single().execute()
+    user_resp = db.table("users").select("name, resume_text").eq("id", user_id).single().execute()
     user = user_resp.data or {}
     if not user.get("resume_text"):
         raise HTTPException(400, "Add your resume first — the cover letter is written from it.")
 
-    job_resp = supabase.table("jobs").select("title, company, description").eq("id", row["job_id"]).single().execute()
+    job_resp = db.table("jobs").select("title, company, description").eq("id", row["job_id"]).single().execute()
     job = job_resp.data
     if not job:
         raise HTTPException(404, "The job posting for this match is no longer available.")
@@ -584,7 +581,7 @@ async def generate_cover_letter_on_demand(user_id: str, match_id: str, payload: 
         raise HTTPException(503, "Couldn't generate the letter right now — try again in a minute.")
 
     try:
-        supabase.table("user_jobs").update({"cover_letter_text": letter}).eq("id", match_id).execute()
+        db.table("user_jobs").update({"cover_letter_text": letter}).eq("id", match_id).execute()
     except Exception as e:
         logger.warning(f"   Couldn't store cover letter for match {match_id}: {e}")
 
@@ -592,7 +589,7 @@ async def generate_cover_letter_on_demand(user_id: str, match_id: str, payload: 
 
 
 @router.patch("/{user_id}/matches/{match_id}/application-status")
-async def update_application_status(user_id: str, match_id: str, payload: ApplicationStatusRequest, request: Request, t: str = Query("")):
+async def update_application_status(user_id: str, match_id: str, payload: ApplicationStatusRequest, request: Request = None, t: str = Query("")):
     """
     User-asserted application progress (applied → interviewing → offer /
     rejected). Same honesty rule as the Applied button: we only ever show
@@ -603,8 +600,8 @@ async def update_application_status(user_id: str, match_id: str, payload: Applic
     if status not in ALLOWED_APPLICATION_STATUSES:
         raise HTTPException(400, "Unrecognized status.")
 
-    supabase = get_supabase()
-    owns = supabase.table("user_jobs").select("id").eq("id", match_id).eq("user_id", user_id).execute()
+    db = get_db()
+    owns = db.table("user_jobs").select("id").eq("id", match_id).eq("user_id", user_id).execute()
     if not owns.data:
         raise HTTPException(404, "Match not found.")
 
@@ -613,7 +610,7 @@ async def update_application_status(user_id: str, match_id: str, payload: Applic
         "application_status_updated_at": datetime.now(timezone.utc).isoformat() if status else None,
     }
     try:
-        supabase.table("user_jobs").update(update).eq("id", match_id).execute()
+        db.table("user_jobs").update(update).eq("id", match_id).execute()
     except Exception as e:
         logger.warning(f"   Application-status write failed for match {match_id} ({e}) — columns may be unmigrated.")
         raise HTTPException(500, "Couldn't save that — try again in a moment.")
@@ -622,19 +619,14 @@ async def update_application_status(user_id: str, match_id: str, payload: Applic
 
 
 @router.post("/{user_id}/matches/{match_id}/retry-pdf")
-async def retry_pdf(user_id: str, match_id: str, background_tasks: BackgroundTasks, request: Request, t: str = Query("")):
+async def retry_pdf(user_id: str, match_id: str, request: Request = None, t: str = Query("")):
     """
-    TICKET-020: the "Retry" button shown when a resume's PDF failed to
-    generate (never leave a permanent 'Resume generating…' with no way
-    out). Verifies ownership first. Re-renders from the already-generated
-    optimized_resume_text — doesn't re-call the AI optimizer, so this is
-    cheap and fixes infra failures (Chromium crash/timeout/upload) without
-    burning another Gemini call.
+    TICKET-020: Retry PDF rendering inline from already-generated resume text.
     """
     _require_dashboard_token(user_id, t, request)
-    supabase = get_supabase()
+    db = get_db()
     owns = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("id, optimized_resume_text")
         .eq("id", match_id)
         .eq("user_id", user_id)
@@ -646,8 +638,8 @@ async def retry_pdf(user_id: str, match_id: str, background_tasks: BackgroundTas
         raise HTTPException(400, "This match doesn't have a tailored resume to render yet.")
 
     from core.pdf_generator import generate_pdf_for_match
-    background_tasks.add_task(generate_pdf_for_match, match_id)
-    return {"status": "started", "message": "Retrying — this can take up to a minute."}
+    pdf_url = await generate_pdf_for_match(match_id)
+    return {"status": "done" if pdf_url else "failed", "pdf_url": pdf_url}
 
 
 # ── AI Application Review — add your own job, review it, then decide ──────────
@@ -678,11 +670,11 @@ def _sniff_image_mime(content: bytes) -> str | None:
     return None
 
 
-async def _run_recruiter_eval(supabase, user_id: str, job: dict, match_id: str) -> dict | None:
+async def _run_recruiter_eval(db, user_id: str, job: dict, match_id: str) -> dict | None:
     """Shared by confirm + analyze: run the eval, persist it on the match
     row (best-effort, same contract as optimizer._store_recruiter_eval)."""
     user_resp = (
-        supabase.table("users")
+        db.table("users")
         .select("resume_text, target_roles, experience_level")
         .eq("id", user_id)
         .single()
@@ -692,7 +684,7 @@ async def _run_recruiter_eval(supabase, user_id: str, job: dict, match_id: str) 
     eval_result = await evaluate_match(user_resp.data or {}, job)
     if eval_result is not None:
         try:
-            supabase.table("user_jobs").update({"recruiter_eval": eval_result}).eq("id", match_id).execute()
+            db.table("user_jobs").update({"recruiter_eval": eval_result}).eq("id", match_id).execute()
         except Exception as e:
             logger.info(f"   Couldn't store recruiter_eval ({e}) — run the recruiter_eval column migration.")
     return eval_result
@@ -701,6 +693,7 @@ async def _run_recruiter_eval(supabase, user_id: str, job: dict, match_id: str) 
 @router.post("/{user_id}/job-intake/extract")
 async def job_intake_extract(
     user_id: str,
+    request: Request = None,
     t: str = Query(""),
     url: str = Form(""),
     text: str = Form(""),
@@ -800,7 +793,7 @@ class JobConfirmRequest(BaseModel):
 
 
 @router.post("/{user_id}/job-intake/confirm")
-async def job_intake_confirm(user_id: str, payload: JobConfirmRequest, request: Request, t: str = Query("")):
+async def job_intake_confirm(user_id: str, payload: JobConfirmRequest, request: Request = None, t: str = Query("")):
     """
     Step 2 of add-a-job: the user has reviewed/corrected the extracted
     details. Store the job + match, run the recruiter analysis, and hand
@@ -817,7 +810,7 @@ async def job_intake_confirm(user_id: str, payload: JobConfirmRequest, request: 
     if not check_budget(f"job_analysis_{user_id}", settings.job_analyses_per_user_daily):
         raise HTTPException(429, _JOB_ANALYSIS_BUDGET_MSG)
 
-    supabase = get_supabase()
+    db = get_db()
     url = (payload.url or "").strip()
 
     # Reuse the fetched-jobs row when this URL is already in the job store
@@ -825,7 +818,7 @@ async def job_intake_confirm(user_id: str, payload: JobConfirmRequest, request: 
     # the same job every other user's matches reference.
     job_row = None
     if url:
-        existing = supabase.table("jobs").select("*").eq("source_url", url).execute()
+        existing = db.table("jobs").select("*").eq("source_url", url).execute()
         if existing.data:
             job_row = existing.data[0]
 
@@ -850,13 +843,13 @@ async def job_intake_confirm(user_id: str, payload: JobConfirmRequest, request: 
             is_remote=payload.is_remote,
         )
         try:
-            inserted = supabase.table("jobs").insert(job).execute()
+            inserted = db.table("jobs").insert(job).execute()
             job_row = (inserted.data or [None])[0]
         except Exception:
             # Lost a race on source_url (two tabs, or another user adding
             # the same posting) — the row exists now, use it.
             if url:
-                existing = supabase.table("jobs").select("*").eq("source_url", url).execute()
+                existing = db.table("jobs").select("*").eq("source_url", url).execute()
                 job_row = (existing.data or [None])[0]
         if job_row is None:
             raise HTTPException(500, "Couldn't save that job — try again in a moment.")
@@ -865,7 +858,7 @@ async def job_intake_confirm(user_id: str, payload: JobConfirmRequest, request: 
     from datetime import date as _date
     today = _date.today().isoformat()
     existing_match = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("id")
         .eq("user_id", user_id)
         .eq("job_id", job_row["id"])
@@ -876,7 +869,7 @@ async def job_intake_confirm(user_id: str, payload: JobConfirmRequest, request: 
         match_id = existing_match.data[0]["id"]
     else:
         created = (
-            supabase.table("user_jobs")
+            db.table("user_jobs")
             .insert({
                 "user_id": user_id,
                 "job_id": job_row["id"],
@@ -892,7 +885,7 @@ async def job_intake_confirm(user_id: str, payload: JobConfirmRequest, request: 
             raise HTTPException(500, "Couldn't save that job — try again in a moment.")
         match_id = created.data[0]["id"]
 
-    eval_result = await _run_recruiter_eval(supabase, user_id, job_row, match_id)
+    eval_result = await _run_recruiter_eval(db, user_id, job_row, match_id)
     return {
         "status": "ok",
         "match_id": match_id,
@@ -913,7 +906,7 @@ class AnalyzeRequest(BaseModel):
 
 
 @router.post("/{user_id}/matches/{match_id}/analyze")
-async def analyze_match(user_id: str, match_id: str, payload: AnalyzeRequest, request: Request, t: str = Query("")):
+async def analyze_match(user_id: str, match_id: str, payload: AnalyzeRequest, request: Request = None, t: str = Query("")):
     """
     On-demand recruiter analysis for a pipeline-found match. The pipeline
     only evaluates the top few matches it generates resumes for — this
@@ -921,10 +914,10 @@ async def analyze_match(user_id: str, match_id: str, payload: AnalyzeRequest, re
     dashboard BEFORE spending a resume generation on it.
     """
     _require_dashboard_token(user_id, t, request)
-    supabase = get_supabase()
+    db = get_db()
 
     owns = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("id, job_id, recruiter_eval")
         .eq("id", match_id)
         .eq("user_id", user_id)
@@ -940,11 +933,11 @@ async def analyze_match(user_id: str, match_id: str, payload: AnalyzeRequest, re
     if not check_budget(f"job_analysis_{user_id}", settings.job_analyses_per_user_daily):
         raise HTTPException(429, _JOB_ANALYSIS_BUDGET_MSG)
 
-    job_resp = supabase.table("jobs").select("title, company, description").eq("id", row["job_id"]).single().execute()
+    job_resp = db.table("jobs").select("title, company, description").eq("id", row["job_id"]).single().execute()
     if not job_resp.data:
         raise HTTPException(404, "The job posting for this match is no longer available.")
 
-    eval_result = await _run_recruiter_eval(supabase, user_id, job_resp.data, match_id)
+    eval_result = await _run_recruiter_eval(db, user_id, job_resp.data, match_id)
     if eval_result is None:
         raise HTTPException(503, "The AI recruiter is busy right now — try again in a minute.")
     return {"status": "ok", "recruiter_eval": eval_result, "cached": False}
@@ -952,8 +945,8 @@ async def analyze_match(user_id: str, match_id: str, payload: AnalyzeRequest, re
 
 # ── Fit Check round: save-for-later, decision notes, cover-letter edits ───────
 
-def _require_owned_match(supabase, user_id: str, match_id: str) -> None:
-    owns = supabase.table("user_jobs").select("id").eq("id", match_id).eq("user_id", user_id).execute()
+def _require_owned_match(db, user_id: str, match_id: str) -> None:
+    owns = db.table("user_jobs").select("id").eq("id", match_id).eq("user_id", user_id).execute()
     if not owns.data:
         raise HTTPException(404, "Match not found.")
 
@@ -963,16 +956,16 @@ class SaveRequest(BaseModel):
 
 
 @router.post("/{user_id}/matches/{match_id}/save")
-async def save_match(user_id: str, match_id: str, payload: SaveRequest, request: Request, t: str = Query("")):
+async def save_match(user_id: str, match_id: str, payload: SaveRequest, request: Request = None, t: str = Query("")):
     """Shortlist toggle — users collect jobs first and apply later; this is
     the 'later' bucket. Same user-asserted-only philosophy as Applied."""
     _require_dashboard_token(user_id, t, request)
-    supabase = get_supabase()
-    _require_owned_match(supabase, user_id, match_id)
+    db = get_db()
+    _require_owned_match(db, user_id, match_id)
 
     update = {"saved_at": datetime.now(timezone.utc).isoformat() if payload.saved else None}
     try:
-        supabase.table("user_jobs").update(update).eq("id", match_id).execute()
+        db.table("user_jobs").update(update).eq("id", match_id).execute()
     except Exception as e:
         logger.warning(f"   Save write failed for match {match_id} ({e}) — saved_at column may be unmigrated.")
         raise HTTPException(500, "Couldn't save that — try again in a moment.")
@@ -987,16 +980,16 @@ _MAX_NOTES_CHARS = 2000
 
 
 @router.patch("/{user_id}/matches/{match_id}/notes")
-async def update_notes(user_id: str, match_id: str, payload: NotesRequest, request: Request, t: str = Query("")):
+async def update_notes(user_id: str, match_id: str, payload: NotesRequest, request: Request = None, t: str = Query("")):
     """The user's own memory on a job ('recruiter contacted me', 'need visa
     clarity') — context the AI can't know. Empty text clears the note."""
     _require_dashboard_token(user_id, t, request)
     text = (payload.text or "").strip()[:_MAX_NOTES_CHARS]
-    supabase = get_supabase()
-    _require_owned_match(supabase, user_id, match_id)
+    db = get_db()
+    _require_owned_match(db, user_id, match_id)
 
     try:
-        supabase.table("user_jobs").update({"user_notes": text or None}).eq("id", match_id).execute()
+        db.table("user_jobs").update({"user_notes": text or None}).eq("id", match_id).execute()
     except Exception as e:
         logger.warning(f"   Notes write failed for match {match_id} ({e}) — user_notes column may be unmigrated.")
         raise HTTPException(500, "Couldn't save that note — try again in a moment.")
@@ -1011,7 +1004,7 @@ _MAX_COVER_LETTER_CHARS = 10_000
 
 
 @router.patch("/{user_id}/matches/{match_id}/cover-letter")
-async def edit_cover_letter(user_id: str, match_id: str, payload: CoverLetterEditRequest, request: Request, t: str = Query("")):
+async def edit_cover_letter(user_id: str, match_id: str, payload: CoverLetterEditRequest, request: Request = None, t: str = Query("")):
     """Persist the user's edits to their cover letter — no one sends 100%
     AI-written text, and losing tweaks on every modal close forced them to
     re-edit each time. Regenerate still overwrites with a fresh draft."""
@@ -1019,17 +1012,17 @@ async def edit_cover_letter(user_id: str, match_id: str, payload: CoverLetterEdi
     text = (payload.text or "").strip()
     if not text:
         raise HTTPException(400, "The letter can't be empty — use Regenerate for a fresh draft instead.")
-    supabase = get_supabase()
-    _require_owned_match(supabase, user_id, match_id)
+    db = get_db()
+    _require_owned_match(db, user_id, match_id)
 
     try:
-        supabase.table("user_jobs").update({"cover_letter_text": text[:_MAX_COVER_LETTER_CHARS]}).eq("id", match_id).execute()
+        db.table("user_jobs").update({"cover_letter_text": text[:_MAX_COVER_LETTER_CHARS]}).eq("id", match_id).execute()
     except Exception as e:
         logger.warning(f"   Cover-letter edit failed for match {match_id} ({e}).")
         raise HTTPException(500, "Couldn't save your edits — try again in a moment.")
     return {"status": "ok"}
 @router.post("/{user_id}/resume/plain-download")
-async def generate_plain_resume(user_id: str, background_tasks: BackgroundTasks, request: Request, t: str = Query("")):
+async def generate_plain_resume(user_id: str, request: Request = None, t: str = Query("")):
     """
     On-demand plain resume generation — no AI optimization, just the user's
     base profile formatted into a nice PDF using their chosen template.
@@ -1051,3 +1044,193 @@ async def generate_plain_resume(user_id: str, background_tasks: BackgroundTasks,
     except Exception as e:
         logger.error(f"   ❌ Plain PDF generation failed for user {user_id}: {e}")
         raise HTTPException(500, "Couldn't generate the PDF right now — try again in a minute.")
+
+
+_STOPWORDS = {
+    "about", "above", "across", "after", "against", "along", "also", "among", "and",
+    "any", "are", "around", "because", "been", "before", "being", "below", "between",
+    "both", "build", "building", "but", "can", "company", "could", "day", "days",
+    "degree", "description", "develop", "developing", "each", "either", "ensure",
+    "every", "experience", "for", "from", "full", "good", "great", "have", "having",
+    "help", "her", "here", "his", "how", "ideal", "including", "into", "job", "join",
+    "just", "keep", "know", "knowledge", "large", "like", "looking", "make", "making",
+    "many", "may", "more", "most", "must", "need", "new", "not", "now", "one", "only",
+    "opportunity", "other", "our", "out", "over", "own", "part", "people", "per",
+    "plus", "position", "preferred", "product", "products", "provide", "related",
+    "required", "requirements", "responsibilities", "role", "same", "see", "should",
+    "skills", "some", "strong", "such", "support", "team", "teams", "than", "that",
+    "the", "their", "them", "then", "there", "these", "they", "this", "those",
+    "through", "time", "under", "understanding", "until", "use", "using", "very",
+    "want", "was", "way", "well", "were", "what", "when", "where", "which", "while",
+    "who", "will", "with", "within", "without", "work", "working", "would", "year",
+    "years", "you", "your",
+}
+
+
+def _extract_job_keywords(title: str, description: str, limit: int = 24) -> list[str]:
+    """Extract distinct domain/skill keywords from job title + description."""
+    import re
+    from collections import Counter
+
+    text = f"{title or ''} {title or ''} {description or ''}".lower()
+    tokens = re.findall(r"[a-z][a-z0-9\+\.#\-]{1,24}", text)
+    counts: Counter[str] = Counter()
+    for tok in tokens:
+        clean = tok.strip(".-")
+        if len(clean) < 2 or clean in _STOPWORDS or clean.isdigit():
+            continue
+        counts[clean] += 1
+    return [word for word, _ in counts.most_common(limit)]
+
+
+def _compute_keyword_match(resume_text: str, keywords: list[str]) -> tuple[int, list[str], list[str]]:
+    """Return (percentage 0-100, matched_terms, missing_terms)."""
+    if not keywords:
+        return 75, [], []
+    lower_resume = (resume_text or "").lower()
+    matched = [kw for kw in keywords if kw in lower_resume]
+    missing = [kw for kw in keywords if kw not in lower_resume]
+    pct = min(99, max(10, round((len(matched) / len(keywords)) * 100)))
+    return pct, matched, missing
+
+
+class ResumeEditRequest(BaseModel):
+    resume_text: str
+    template_name: str | None = None
+
+
+_MAX_RESUME_CHARS = 25_000
+
+
+@router.get("/{user_id}/matches/{match_id}/resume")
+async def get_match_resume_for_editor(
+    user_id: str,
+    match_id: str,
+    request: Request = None,
+    t: str = Query(""),
+):
+    """Return editable resume text, job details, and extracted keywords for live match %."""
+    _require_dashboard_token(user_id, t, request)
+    db = get_db()
+    _require_owned_match(db, user_id, match_id)
+
+    row_resp = (
+        db.table("user_jobs")
+        .select("id, optimized_resume_text, match_score, pdf_url, jobs(title, company, description)")
+        .eq("id", match_id)
+        .limit(1)
+        .execute()
+    )
+    if not row_resp.data:
+        raise HTTPException(404, "Match not found.")
+    row = row_resp.data[0]
+    job = row.get("jobs") or {}
+
+    user_resp = (
+        db.table("users")
+        .select("resume_text, resume_template")
+        .eq("id", user_id)
+        .limit(1)
+        .execute()
+    )
+    user_row = (user_resp.data or [{}])[0]
+    resume_text = row.get("optimized_resume_text") or user_row.get("resume_text") or ""
+    keywords = _extract_job_keywords(job.get("title") or "", job.get("description") or "")
+    live_pct, matched, missing = _compute_keyword_match(resume_text, keywords)
+
+    return {
+        "match_id": match_id,
+        "resume_text": resume_text,
+        "template_name": user_row.get("resume_template") or "professional",
+        "pdf_url": row.get("pdf_url"),
+        "job_title": job.get("title") or "",
+        "company": job.get("company") or "",
+        "job_keywords": keywords,
+        "matched_terms": matched,
+        "missing_terms": missing,
+        "live_match_score": live_pct,
+        "stored_match_score": row.get("match_score"),
+    }
+
+
+@router.patch("/{user_id}/matches/{match_id}/resume")
+async def save_and_render_match_resume(
+    user_id: str,
+    match_id: str,
+    payload: ResumeEditRequest,
+    request: Request = None,
+    t: str = Query(""),
+):
+    """Save user-edited resume text, regenerate clean PDF in Neon, and return new pdf_url + match score."""
+    _require_dashboard_token(user_id, t, request)
+    text = (payload.resume_text or "").strip()
+    if not text:
+        raise HTTPException(400, "Resume text cannot be empty.")
+    text = text[:_MAX_RESUME_CHARS]
+
+    db = get_db()
+    _require_owned_match(db, user_id, match_id)
+
+    row_resp = (
+        db.table("user_jobs")
+        .select("id, jobs(title, company, description)")
+        .eq("id", match_id)
+        .limit(1)
+        .execute()
+    )
+    if not row_resp.data:
+        raise HTTPException(404, "Match not found.")
+    job = row_resp.data[0].get("jobs") or {}
+
+    user_resp = (
+        db.table("users")
+        .select("name, email, location, target_roles, resume_template, linkedin_url, portfolio_url, github_url")
+        .eq("id", user_id)
+        .limit(1)
+        .execute()
+    )
+    user_row = (user_resp.data or [{}])[0]
+    chosen_template = (
+        payload.template_name
+        if payload.template_name in {"professional", "modern", "classic", "minimal"}
+        else (user_row.get("resume_template") or "professional")
+    )
+
+    from core.pdf_generator import render_resume_pdf_bytes, upload_pdf_bytes
+
+    pdf_bytes = render_resume_pdf_bytes(
+        user_name=user_row.get("name") or "Applicant",
+        user_email=user_row.get("email") or "",
+        job_title=job.get("title") or "",
+        company=job.get("company") or "",
+        resume_text=text,
+        template_name=chosen_template,
+        target_role=(user_row.get("target_roles") or [""])[0] if user_row.get("target_roles") else "",
+        user_location=user_row.get("location") or "",
+        linkedin_url=user_row.get("linkedin_url") or "",
+        portfolio_url=user_row.get("portfolio_url") or "",
+        github_url=user_row.get("github_url") or "",
+    )
+    storage_path = f"{user_id}/{match_id}.pdf"
+    pdf_url = upload_pdf_bytes(pdf_bytes, storage_path)
+    if not pdf_url:
+        raise HTTPException(500, "Couldn't store the regenerated PDF — please try again.")
+
+    keywords = _extract_job_keywords(job.get("title") or "", job.get("description") or "")
+    live_pct, matched, missing = _compute_keyword_match(text, keywords)
+
+    update_payload: dict = {
+        "optimized_resume_text": text,
+        "pdf_url": pdf_url,
+        "status": "pdf_ready",
+    }
+    db.table("user_jobs").update(update_payload).eq("id", match_id).execute()
+
+    return {
+        "status": "ok",
+        "pdf_url": pdf_url,
+        "template_name": chosen_template,
+        "live_match_score": live_pct,
+        "matched_terms": matched,
+        "missing_terms": missing,
+    }

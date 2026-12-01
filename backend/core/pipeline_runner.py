@@ -17,7 +17,7 @@ pipeline.py's file-logging setup.
 from __future__ import annotations
 import logging
 
-from database.supabase_client import get_supabase
+from database.neon_client import get_db
 from jobs.fetchers import run_all_fetchers
 from core.config import get_settings
 from core.skill_maps import get_search_queries, JOB_CATEGORIES
@@ -33,7 +33,7 @@ async def _embed_unembedded_jobs(batch_size: int = 50) -> int:
     if no AI provider is configured or the budget is exhausted — the matcher
     falls back to keyword matching in that case.
     """
-    supabase = get_supabase()
+    db = get_db()
     try:
         from core.ai import get_ai_provider
         ai = get_ai_provider()
@@ -42,7 +42,7 @@ async def _embed_unembedded_jobs(batch_size: int = 50) -> int:
         return 0
 
     resp = (
-        supabase.table("jobs")
+        db.table("jobs")
         .select("id, title, company, description")
         .is_("embedding", "null")
         .limit(batch_size)
@@ -54,7 +54,7 @@ async def _embed_unembedded_jobs(batch_size: int = 50) -> int:
         try:
             text = f"{job['title']} at {job.get('company', '')}. {(job.get('description') or '')[:1000]}"
             embedding = await ai.embed_text(text)
-            supabase.table("jobs").update({"embedding": embedding}).eq("id", job["id"]).execute()
+            db.table("jobs").update({"embedding": embedding}).eq("id", job["id"]).execute()
             count += 1
         except Exception as e:
             # First failure (missing key / budget) — stop hammering; keyword match covers us.
@@ -76,7 +76,7 @@ async def _classify_unknown_experience_jobs(batch_size: int = 50) -> int:
     the AI provider itself is unavailable; the matcher's existing
     "unknown data passes" policy covers the rest.
     """
-    supabase = get_supabase()
+    db = get_db()
     try:
         from core.job_classifier import resolve_job_experience
     except Exception as e:
@@ -90,7 +90,7 @@ async def _classify_unknown_experience_jobs(batch_size: int = 50) -> int:
     # got resolved at all (live symptom: "still seeing 3-5yr jobs" — their
     # truncated API descriptions were never backfilled from the full page).
     resp = (
-        supabase.table("jobs")
+        db.table("jobs")
         .select("id, title, description, source_url")
         .is_("required_experience_months", "null")
         .is_("seniority_level", "null")
@@ -112,7 +112,7 @@ async def _classify_unknown_experience_jobs(batch_size: int = 50) -> int:
         if result is None:
             continue
         try:
-            supabase.table("jobs").update(result).eq("id", job["id"]).execute()
+            db.table("jobs").update(result).eq("id", job["id"]).execute()
             count += 1
         except Exception as e:
             logger.warning(f"   Couldn't write AI classification for job {job['id']} ({e}) — continuing.")
@@ -123,7 +123,7 @@ async def _classify_unknown_experience_jobs(batch_size: int = 50) -> int:
     # us whether extraction is genuinely working or silently falling behind.
     try:
         remaining = (
-            supabase.table("jobs")
+            db.table("jobs")
             .select("id", count="exact")
             .is_("required_experience_months", "null")
             .is_("seniority_level", "null")
@@ -250,16 +250,16 @@ def _fetch_targets(users: list[dict]) -> list[tuple[str, dict | None]]:
 async def run_fetch_and_match_jobs_only() -> dict:
     """Fetch → embed → match for all active users. No resumes/PDFs/email —
     the delivery half runs separately, per user, at their chosen digest slot."""
-    supabase = get_supabase()
+    db = get_db()
     # secondary_categories is a newer column — degrade progressively so an
     # un-run migration costs the feature, never the whole fetch phase.
     try:
-        users = supabase.table("users").select("id, job_category, target_roles, preferred_locations, secondary_categories").eq("is_active", True).execute().data or []
+        users = db.table("users").select("id, job_category, target_roles, preferred_locations, secondary_categories").eq("is_active", True).execute().data or []
     except Exception:
         try:
-            users = supabase.table("users").select("id, job_category, target_roles, preferred_locations").eq("is_active", True).execute().data or []
+            users = db.table("users").select("id, job_category, target_roles, preferred_locations").eq("is_active", True).execute().data or []
         except Exception:
-            users = supabase.table("users").select("id, job_category, target_roles").eq("is_active", True).execute().data or []
+            users = db.table("users").select("id, job_category, target_roles").eq("is_active", True).execute().data or []
     categories = sorted({(u.get("job_category") or "").strip() or "ui_ux_designer" for u in users})
 
     total_fetched = 0
@@ -286,9 +286,9 @@ async def run_fetch_and_match() -> dict:
     """The full pipeline in one shot: fetch → embed → match → optimize →
     PDF → email for every active user. Used by the manual admin trigger;
     the scheduler uses the split halves to honor per-user digest slots."""
-    supabase = get_supabase()
+    db = get_db()
     fetch_stats = await run_fetch_and_match_jobs_only()
-    users = supabase.table("users").select("id").eq("is_active", True).execute().data or []
+    users = db.table("users").select("id").eq("is_active", True).execute().data or []
 
     resumes = pdfs = emails = 0
     for user in users:

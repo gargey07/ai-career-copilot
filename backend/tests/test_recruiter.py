@@ -223,7 +223,7 @@ def _pipeline_db(quota=2):
 
 def _patch_optimizer(monkeypatch, db, verdicts: dict | None):
     """verdicts: job title -> verdict; None means eval is unavailable."""
-    monkeypatch.setattr(optimizer, "get_supabase", lambda: db)
+    monkeypatch.setattr(optimizer, "get_db", lambda: db)
     monkeypatch.setattr(optimizer, "_find_recent_resume", lambda *a, **k: None)
 
     async def fake_eval(user, job):

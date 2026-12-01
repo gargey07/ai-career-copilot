@@ -73,7 +73,7 @@ def _rows():
 
 def test_only_queries_jobs_missing_both_columns(monkeypatch):
     db = _FakeSupabase([])
-    monkeypatch.setattr(pipeline_runner, "get_supabase", lambda: db)
+    monkeypatch.setattr(pipeline_runner, "get_db", lambda: db)
 
     query_conditions = []
 
@@ -110,7 +110,7 @@ def test_classifies_and_writes_results(monkeypatch):
         def table(self, name):
             return _Query(rows)
 
-    monkeypatch.setattr(pipeline_runner, "get_supabase", lambda: _DB())
+    monkeypatch.setattr(pipeline_runner, "get_db", lambda: _DB())
 
     async def fake_classify(job):
         if job["id"] == "j1":
@@ -132,7 +132,7 @@ def test_never_raises_when_job_classifier_unavailable(monkeypatch):
         return __import__(name, *a, **k)
 
     db = _FakeSupabase([])
-    monkeypatch.setattr(pipeline_runner, "get_supabase", lambda: db)
+    monkeypatch.setattr(pipeline_runner, "get_db", lambda: db)
     # Simulate the inline `from core.job_classifier import classify_job`
     # failing (e.g. missing dependency) by breaking the module attribute.
     import sys

@@ -1,33 +1,22 @@
 """
-Dashboard access tokens — signed, no expiry, no login required
-──────────────────────────────────────────────────────────────
-Dashboard links carry `?t=<user_id>.<sig>` instead of a raw user_id, so a
-dashboard (and its write endpoints: feedback, retry-pdf, preferences,
-applied) can only be reached by someone holding a link we actually issued
-— guessing another user's UUID no longer grants access to anything.
-
-Same construction as core/unsubscribe.py, with one critical difference:
-the MAC is computed over a PURPOSE-PREFIXED payload ("dash:" + user_id),
-not the raw user_id. Unsubscribe tokens sign the raw user_id and sit in
-the footer of every email ever sent — without domain separation here,
-every one of those unsubscribe links would double as a dashboard login
-token. The prefix makes the two token families mutually unusable.
-(Unsubscribe keeps its raw format: links already in inboxes must keep
-working, and the worst an unsubscribe token can do is unsubscribe.)
-
-No expiry, deliberately: like unsubscribe links, dashboard links live in
-email inboxes indefinitely, and this beta has no session/re-auth flow to
-fall back on. Rotating APP_SECRET_KEY invalidates every issued link.
+Dashboard & File Access Tokens
+──────────────────────────────
+1. Dashboard tokens (`?t=<user_id>.<sig>`): signed, no expiry, HMAC-SHA256
+   with domain prefix `"dash:"` so unsubscribe tokens can't be reused here.
+2. Private file tokens (`?token=<exp>.<sig>`): short-lived (default 5 min)
+   for admin inspection of raw uploaded resumes in Neon `stored_files`.
 """
 from __future__ import annotations
 import hashlib
 import hmac
+import time
 
 from core.config import get_settings
 
 settings = get_settings()
 
 _PURPOSE = b"dash:"
+_FILE_PURPOSE = b"file:"
 
 
 def generate_dashboard_token(user_id: str) -> str:
@@ -45,3 +34,25 @@ def verify_dashboard_token(token: str) -> str | None:
     if not hmac.compare_digest(sig, expected):
         return None
     return user_id
+
+
+def generate_file_token(storage_path: str, expires_in_seconds: int = 300) -> str:
+    """Generate a short-lived signed token for a private stored file."""
+    exp = int(time.time()) + max(1, int(expires_in_seconds))
+    payload = f"{storage_path}:{exp}".encode()
+    sig = hmac.new(settings.app_secret_key.encode(), _FILE_PURPOSE + payload, hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def verify_file_token(storage_path: str, token: str) -> bool:
+    """Verify a signed private-file token and enforce expiration."""
+    try:
+        exp_str, sig = token.split(".", 1)
+        exp = int(exp_str)
+    except (ValueError, AttributeError):
+        return False
+    if time.time() > exp:
+        return False
+    payload = f"{storage_path}:{exp}".encode()
+    expected = hmac.new(settings.app_secret_key.encode(), _FILE_PURPOSE + payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)

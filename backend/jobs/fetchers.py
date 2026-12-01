@@ -20,7 +20,7 @@ from core.config import get_settings
 from core.locations import ADZUNA_COUNTRIES, resolve_fetch_location
 from core.skill_maps import GENERIC_ROLE_WORDS
 from core.usage_guard import check_budget
-from database.supabase_client import get_supabase
+from database.neon_client import get_db
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -622,14 +622,14 @@ async def store_jobs(jobs: list[dict]) -> int:
     if not jobs:
         return 0
 
-    supabase = get_supabase()
+    db = get_db()
     attempt_jobs = jobs
     stripped: list[str] = []
     to_strip = list(_OPTIONAL_JOB_COLUMNS)
     while True:
         try:
             response = (
-                supabase.table("jobs")
+                db.table("jobs")
                 .upsert(attempt_jobs, on_conflict="source_url", ignore_duplicates=True)
                 .execute()
             )

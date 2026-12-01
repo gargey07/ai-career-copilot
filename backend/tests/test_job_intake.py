@@ -191,7 +191,7 @@ _EVAL = {"verdict": "apply", "fit_score": 70, "strengths": ["Python"], "missing"
 
 def _patch_endpoint_env(monkeypatch, db, budget_ok=True, eval_result=_EVAL):
     monkeypatch.setattr(users_module, "verify_dashboard_token", lambda t: "u1" if t == "good" else None)
-    monkeypatch.setattr(users_module, "get_supabase", lambda: db)
+    monkeypatch.setattr(users_module, "get_db", lambda: db)
     monkeypatch.setattr(users_module, "check_budget", lambda key, limit: budget_ok)
 
     async def fake_eval(user, job):

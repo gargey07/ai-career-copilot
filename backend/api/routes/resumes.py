@@ -31,13 +31,13 @@ from core.resume_parser import (
     upload_resume_file,
 )
 from core.usage_guard import check_budget
-from database.supabase_client import get_supabase
+from database.neon_client import get_db
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 router = APIRouter()
 
-MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5MB
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024  # 4MB (stays under Vercel's 4.5MB payload limit)
 RESUME_TEMPLATES = {"professional", "modern", "classic", "minimal"}  # backend/templates/resume_<name>.html
 _CONTENT_TYPES = {
     "pdf": "application/pdf",
@@ -233,22 +233,22 @@ async def _download_url(url: str, max_bytes: int) -> tuple[bytes, str]:
 
 
 def _create_parse_job(source: str, file_path: Optional[str]) -> dict:
-    supabase = get_supabase()
-    resp = supabase.table("resume_parse_jobs").insert(
+    db = get_db()
+    resp = db.table("resume_parse_jobs").insert(
         {"source": source, "file_path": file_path, "status": "pending"}
     ).execute()
     return resp.data[0]
 
 
 async def _process_parse_job(job_id: str, content: bytes, filename: str) -> None:
-    """Runs in the background after the upload response has already been sent."""
-    supabase = get_supabase()
+    """Extracts and parses uploaded resume text into `resume_parse_jobs`."""
+    db = get_db()
     try:
-        supabase.table("resume_parse_jobs").update({"status": "processing"}).eq("id", job_id).execute()
+        db.table("resume_parse_jobs").update({"status": "processing"}).eq("id", job_id).execute()
 
         text = extract_text(content, filename)
         if is_text_too_short(text):
-            supabase.table("resume_parse_jobs").update({
+            db.table("resume_parse_jobs").update({
                 "status": "failed",
                 "error_message": (
                     "This looks like a scanned image with no extractable text — "
@@ -258,22 +258,22 @@ async def _process_parse_job(job_id: str, content: bytes, filename: str) -> None
             return
 
         profile = await parse_resume_text(text)
-        supabase.table("resume_parse_jobs").update({"status": "done", "result": profile}).eq("id", job_id).execute()
+        db.table("resume_parse_jobs").update({"status": "done", "result": profile}).eq("id", job_id).execute()
 
     except Exception as e:
         logger.error(f"   ❌ Resume parse job {job_id} failed: {e}")
         try:
-            supabase.table("resume_parse_jobs").update({
+            db.table("resume_parse_jobs").update({
                 "status": "failed",
                 "error_message": "Something went wrong parsing your resume. Try again or fill in manually.",
             }).eq("id", job_id).execute()
         except Exception:
-            pass  # DB itself may be unreachable — nothing more we can do
+            pass
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 @router.post("/upload", status_code=202)
-async def upload_resume(request: Request, background_tasks: BackgroundTasks, file: UploadFile = File(...)):
+async def upload_resume(request: Request, file: UploadFile = File(...)):
     content = await file.read()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(400, f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)}MB limit.")
@@ -288,13 +288,13 @@ async def upload_resume(request: Request, background_tasks: BackgroundTasks, fil
     upload_resume_file(content, storage_path, _CONTENT_TYPES[extension])
 
     job = _create_parse_job(source="file", file_path=storage_path)
-    background_tasks.add_task(_process_parse_job, job["id"], content, f"resume.{extension}")
+    await _process_parse_job(job["id"], content, f"resume.{extension}")
 
-    return {"job_id": job["id"], "status": "pending"}
+    return {"job_id": job["id"], "status": "done"}
 
 
 @router.post("/upload-url", status_code=202)
-async def upload_resume_from_url(payload: UploadUrlRequest, request: Request, background_tasks: BackgroundTasks):
+async def upload_resume_from_url(payload: UploadUrlRequest, request: Request):
     if not payload.url.startswith(("http://", "https://")):
         raise HTTPException(400, "Please provide a valid http(s) URL.")
 
@@ -323,15 +323,15 @@ async def upload_resume_from_url(payload: UploadUrlRequest, request: Request, ba
     upload_resume_file(content, storage_path, _CONTENT_TYPES[extension])
 
     job = _create_parse_job(source="url", file_path=storage_path)
-    background_tasks.add_task(_process_parse_job, job["id"], content, f"resume.{extension}")
+    await _process_parse_job(job["id"], content, f"resume.{extension}")
 
-    return {"job_id": job["id"], "status": "pending"}
+    return {"job_id": job["id"], "status": "done"}
 
 
 @router.get("/parse-status/{job_id}")
 async def get_parse_status(job_id: str):
-    supabase = get_supabase()
-    resp = supabase.table("resume_parse_jobs").select("status, result, error_message, file_path").eq("id", job_id).execute()
+    db = get_db()
+    resp = db.table("resume_parse_jobs").select("status, result, error_message, file_path").eq("id", job_id).execute()
     if not resp.data:
         raise HTTPException(404, "Parse job not found.")
     return resp.data[0]
@@ -397,11 +397,11 @@ async def _match_new_user(user_id: str) -> None:
     # budget-guarded like every fetch; a failure just means matching runs
     # against whatever pool already exists.
     try:
-        from database.supabase_client import get_supabase
+        from database.neon_client import get_db
         from jobs.fetchers import run_all_fetchers, resolve_fetch_location
         from core.pipeline_runner import _queries_for_category
 
-        user_resp = get_supabase().table("users").select("job_category, preferred_locations").eq("id", user_id).single().execute()
+        user_resp = get_db().table("users").select("job_category, preferred_locations").eq("id", user_id).single().execute()
         user_row = user_resp.data or {}
         category = (user_row.get("job_category") or "").strip()
         # First resolvable preferred location steers the signup fetch so a
@@ -437,7 +437,7 @@ async def _match_new_user(user_id: str) -> None:
         logger.warning(f"⚠️  Instant resume generation failed for {user_id}: {e}")
 
 
-def _already_matched_today(supabase, user_id: str) -> bool:
+def _already_matched_today(db, user_id: str) -> bool:
     """True when this user already has matches for today. A profile EDIT
     (confirm re-runs as an upsert) must not re-burn job-API and AI budget
     on a full fetch+match+optimize cycle the user already got — tomorrow's
@@ -445,7 +445,7 @@ def _already_matched_today(supabase, user_id: str) -> bool:
     False, because skipping a NEW user's first match is the worse outcome."""
     try:
         resp = (
-            supabase.table("user_jobs")
+            db.table("user_jobs")
             .select("id")
             .eq("user_id", user_id)
             .eq("digest_date", date.today().isoformat())
@@ -458,8 +458,8 @@ def _already_matched_today(supabase, user_id: str) -> bool:
 
 
 @router.post("/confirm")
-async def confirm_profile(payload: ConfirmProfileRequest, request: Request, background_tasks: BackgroundTasks):
-    supabase = get_supabase()
+async def confirm_profile(payload: ConfirmProfileRequest, request: Request):
+    db = get_db()
 
     # Cost guard: /confirm schedules real job fetching + AI resume
     # generation. Unlimited unauthenticated re-confirms were a free way to
@@ -550,14 +550,14 @@ async def confirm_profile(payload: ConfirmProfileRequest, request: Request, back
     while True:
         try:
             if token_user_id:
-                resp = supabase.table("users").update(row).eq("id", token_user_id).execute()
+                resp = db.table("users").update(row).eq("id", token_user_id).execute()
                 if resp.data:
                     break
                 # Token valid but row gone (deleted account) — treat as a
                 # fresh signup instead of failing the save.
                 token_user_id = None
                 continue
-            resp = supabase.table("users").upsert(row, on_conflict="email").execute()
+            resp = db.table("users").upsert(row, on_conflict="email").execute()
             break
         except Exception as e:
             missing = next((c for c in newer_columns if c in row and c in str(e)), None)
@@ -568,16 +568,16 @@ async def confirm_profile(payload: ConfirmProfileRequest, request: Request, back
                 if token_user_id and "email" in str(e).lower() and ("unique" in str(e).lower() or "duplicate" in str(e).lower()):
                     raise HTTPException(400, "That email is already used by another account.")
                 raise
-            logger.warning(f"users.{missing} column missing — run the migration in database/schema.sql")
+            logger.warning(f"users.{missing} column missing — run the migration in database/neon_schema.sql")
             row.pop(missing, None)
     if not resp.data:
         raise HTTPException(500, "Failed to save profile.")
 
     user_id = resp.data[0]["id"]
-    if _already_matched_today(supabase, user_id):
+    if _already_matched_today(db, user_id):
         logger.info(f"   Profile edit for {user_id} — matches already exist today, skipping re-fetch/re-match.")
     else:
-        background_tasks.add_task(_match_new_user, user_id)
+        await _match_new_user(user_id)
     # The signed token is the user's key to their own dashboard — dashboard
     # endpoints no longer accept a bare user_id (core/access_token.py).
     from core.access_token import generate_dashboard_token

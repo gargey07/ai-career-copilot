@@ -30,7 +30,7 @@ from datetime import date
 from core.ai import get_ai_provider
 from core.config import get_settings
 from core.skill_maps import JOB_CATEGORIES, GENERIC_ROLE_WORDS
-from database.supabase_client import get_supabase
+from database.neon_client import get_db
 # Safe import direction: jobs.fetchers never imports core.matcher.
 from jobs.fetchers import experience_months_from_text
 
@@ -307,7 +307,7 @@ MIN_KEYWORD_SCORE = 0.55
 _WRONG_ROLE_DEMOTION = 0.5
 
 
-async def _load_relevance_penalties(supabase, user_id: str) -> dict:
+async def _load_relevance_penalties(db, user_id: str) -> dict:
     """
     Personalization signals from "Not relevant" job feedback (job_feedback
     columns; written by POST .../job-feedback). Returns:
@@ -319,7 +319,7 @@ async def _load_relevance_penalties(supabase, user_id: str) -> dict:
     empty = {"exclude_companies": set(), "demote_title_tokens": set()}
     try:
         resp = (
-            supabase.table("user_jobs")
+            db.table("user_jobs")
             .select("job_feedback_reason, jobs(title, company)")
             .eq("user_id", user_id)
             .eq("job_feedback", "not_relevant")
@@ -384,12 +384,12 @@ async def embed_user_profile(user: dict) -> list[float]:
     return await ai.embed_text(profile_text)
 
 
-async def _get_seen_job_ids(supabase, user_id: str) -> dict[str, str]:
+async def _get_seen_job_ids(db, user_id: str) -> dict[str, str]:
     """job_id -> most recent digest_date it was shown to this user. Best-effort:
     a failure here just disables freshness prioritization for this run, it
     never blocks matching."""
     try:
-        resp = supabase.table("user_jobs").select("job_id, digest_date").eq("user_id", user_id).execute()
+        resp = db.table("user_jobs").select("job_id, digest_date").eq("user_id", user_id).execute()
     except Exception as e:
         logger.warning(f"   Couldn't load match history for freshness ({e}) — skipping dedup this run.")
         return {}
@@ -433,7 +433,7 @@ _PURGE_PROTECTED_STATUSES = {"applied", "interviewing", "offered"}
 
 
 async def purge_miscategorized_matches(
-    supabase, user_id: str, user_categories: set[str], category_terms: set[str]
+    db, user_id: str, user_categories: set[str], category_terms: set[str]
 ) -> int:
     """
     Self-healing cleanup for HISTORICAL category leaks (2026-07: Kevin's
@@ -456,7 +456,7 @@ async def purge_miscategorized_matches(
     """
     try:
         resp = (
-            supabase.table("user_jobs")
+            db.table("user_jobs")
             .select(
                 "id, status, applied_at, application_status, feedback, job_feedback, "
                 "jobs(title, description, search_category, source)"
@@ -491,7 +491,7 @@ async def purge_miscategorized_matches(
     if not stale_ids:
         return 0
     try:
-        supabase.table("user_jobs").delete().in_("id", stale_ids).execute()
+        db.table("user_jobs").delete().in_("id", stale_ids).execute()
         logger.info(f"   🧹 Removed {len(stale_ids)} mis-categorized historical match(es) for user {user_id}")
         return len(stale_ids)
     except Exception as e:
@@ -499,7 +499,7 @@ async def purge_miscategorized_matches(
         return 0
 
 
-async def purge_overqualified_matches(supabase, user_id: str, experience_level: str) -> int:
+async def purge_overqualified_matches(db, user_id: str, experience_level: str) -> int:
     """
     Sibling of purge_miscategorized_matches for the OTHER long-running
     leak: stored matches whose job we NOW know asks for more experience
@@ -521,7 +521,7 @@ async def purge_overqualified_matches(supabase, user_id: str, experience_level: 
         return 0
     try:
         resp = (
-            supabase.table("user_jobs")
+            db.table("user_jobs")
             .select(
                 "id, status, applied_at, application_status, feedback, job_feedback, "
                 "jobs(title, description, seniority_level, required_experience_months, source)"
@@ -553,7 +553,7 @@ async def purge_overqualified_matches(supabase, user_id: str, experience_level: 
     if not stale_ids:
         return 0
     try:
-        supabase.table("user_jobs").delete().in_("id", stale_ids).execute()
+        db.table("user_jobs").delete().in_("id", stale_ids).execute()
         logger.info(f"   🧹 Removed {len(stale_ids)} over-qualified historical match(es) for user {user_id}")
         return len(stale_ids)
     except Exception as e:
@@ -573,10 +573,10 @@ async def match_jobs_for_user(user_id: str, limit: int = None) -> list[dict]:
     Returns:
         List of matched jobs with their match_score
     """
-    supabase = get_supabase()
+    db = get_db()
 
     # 1. Get user profile
-    user_resp = supabase.table("users").select("*").eq("id", user_id).single().execute()
+    user_resp = db.table("users").select("*").eq("id", user_id).single().execute()
     if not user_resp.data:
         logger.error(f"❌ User {user_id} not found")
         return []
@@ -593,11 +593,11 @@ async def match_jobs_for_user(user_id: str, limit: int = None) -> list[dict]:
     # run's freshness/dedup logic doesn't count soon-to-be-deleted rows as
     # "seen" history worth avoiding: category leaks, and matches whose job
     # we NOW know asks for more experience than this user has.
-    await purge_miscategorized_matches(supabase, user_id, _user_categories(user), _category_terms(user))
-    await purge_overqualified_matches(supabase, user_id, user.get("experience_level") or "")
+    await purge_miscategorized_matches(db, user_id, _user_categories(user), _category_terms(user))
+    await purge_overqualified_matches(db, user_id, user.get("experience_level") or "")
 
-    seen = await _get_seen_job_ids(supabase, user_id)
-    penalties = await _load_relevance_penalties(supabase, user_id)
+    seen = await _get_seen_job_ids(db, user_id)
+    penalties = await _load_relevance_penalties(db, user_id)
     overfetch = min(limit * _OVERFETCH_MULTIPLIER, _OVERFETCH_CAP)
 
     # 2. Try AI vector matching (Gemini embedding + pgvector). Any failure here
@@ -609,9 +609,9 @@ async def match_jobs_for_user(user_id: str, limit: int = None) -> list[dict]:
             user_embedding = user["resume_embedding"]
         else:
             user_embedding = await embed_user_profile(user)
-            supabase.table("users").update({"resume_embedding": user_embedding}).eq("id", user_id).execute()
+            db.table("users").update({"resume_embedding": user_embedding}).eq("id", user_id).execute()
 
-        matched = supabase.rpc("match_jobs", {"query_embedding": user_embedding, "match_count": overfetch}).execute()
+        matched = db.rpc("match_jobs", {"query_embedding": user_embedding, "match_count": overfetch}).execute()
         jobs = matched.data or []
         if jobs:
             # The match_jobs SQL function's fixed column list doesn't
@@ -629,7 +629,7 @@ async def match_jobs_for_user(user_id: str, limit: int = None) -> list[dict]:
             if job_ids:
                 try:
                     meta_resp = (
-                        supabase.table("jobs")
+                        db.table("jobs")
                         .select("id, search_category, seniority_level, required_experience_months")
                         .in_("id", job_ids)
                         .execute()
@@ -639,7 +639,7 @@ async def match_jobs_for_user(user_id: str, limit: int = None) -> list[dict]:
                     # required_experience_months is the newest column — an
                     # unmigrated DB shouldn't lose category filtering too.
                     try:
-                        cat_resp = supabase.table("jobs").select("id, search_category").in_("id", job_ids).execute()
+                        cat_resp = db.table("jobs").select("id, search_category").in_("id", job_ids).execute()
                         meta_by_id = {row["id"]: row for row in (cat_resp.data or [])}
                     except Exception:
                         logger.warning(f"   Couldn't load candidate metadata ({e}) — skipping category/experience filters this run.")
@@ -685,7 +685,7 @@ async def match_jobs_for_user(user_id: str, limit: int = None) -> list[dict]:
 
     # 3. Keyword fallback — no AI required.
     recent = (
-        supabase.table("jobs")
+        db.table("jobs")
         .select("*")
         .order("collected_at", desc=True)
         .limit(300)
@@ -805,7 +805,7 @@ async def store_matches(user_id: str, matched_jobs: list[dict]) -> int:
     Store matched jobs in the user_jobs table.
     Only stores today's digest — skips if already processed.
     """
-    supabase = get_supabase()
+    db = get_db()
     today = date.today().isoformat()
 
     rows = []
@@ -849,7 +849,7 @@ async def store_matches(user_id: str, matched_jobs: list[dict]) -> int:
     # only the bad rows.
     try:
         stale_resp = (
-            supabase.table("user_jobs")
+            db.table("user_jobs")
             .select("id, job_id")
             .eq("user_id", user_id)
             .eq("digest_date", today)
@@ -858,7 +858,7 @@ async def store_matches(user_id: str, matched_jobs: list[dict]) -> int:
         )
         stale_ids = [r["id"] for r in (stale_resp.data or []) if r.get("job_id") not in fresh_job_ids]
         if stale_ids:
-            supabase.table("user_jobs").delete().in_("id", stale_ids).execute()
+            db.table("user_jobs").delete().in_("id", stale_ids).execute()
             logger.info(f"   Removed {len(stale_ids)} stale unprogressed match(es) for {user_id} (today, no longer in the fresh ranking)")
     except Exception as e:
         logger.warning(f"   Couldn't clean stale matches for {user_id} ({e}) — continuing anyway.")
@@ -868,7 +868,7 @@ async def store_matches(user_id: str, matched_jobs: list[dict]) -> int:
 
     try:
         resp = (
-            supabase.table("user_jobs")
+            db.table("user_jobs")
             .upsert(rows, on_conflict="user_id,job_id,digest_date", ignore_duplicates=True)
             .execute()
         )
@@ -883,7 +883,7 @@ async def store_matches(user_id: str, matched_jobs: list[dict]) -> int:
             logger.warning(f"⚠️  Upsert with match_breakdown failed ({e}) — retrying without it.")
             stripped = [{k: v for k, v in r.items() if k != "match_breakdown"} for r in rows]
             resp = (
-                supabase.table("user_jobs")
+                db.table("user_jobs")
                 .upsert(stripped, on_conflict="user_id,job_id,digest_date", ignore_duplicates=True)
                 .execute()
             )
@@ -896,9 +896,9 @@ async def store_matches(user_id: str, matched_jobs: list[dict]) -> int:
 
 async def run_matching_for_all_users() -> dict:
     """Run job matching for every active user. Called by the daily pipeline."""
-    supabase = get_supabase()
+    db = get_db()
 
-    users_resp = supabase.table("users").select("id, name").eq("is_active", True).execute()
+    users_resp = db.table("users").select("id, name").eq("is_active", True).execute()
     users = users_resp.data or []
 
     logger.info(f"👥 Running matching for {len(users)} active users")

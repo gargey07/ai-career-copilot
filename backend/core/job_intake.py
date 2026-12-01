@@ -74,44 +74,14 @@ _IMAGE_PROMPT = (
 )
 
 
-async def _rendered_page_text(url: str) -> str:
-    """Body text of the page after real browser rendering."""
-    from core.pdf_generator import _pdf_lock
-    from playwright.async_api import async_playwright
-
-    executable_path = os.environ.get("CHROMIUM_EXECUTABLE_PATH") or None
-    # Same single-Chromium discipline as PDF generation — two headless
-    # browsers at once is exactly the RAM spike that used to crash the box.
-    async with _pdf_lock:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(args=["--no-sandbox"], executable_path=executable_path)
-            try:
-                page = await browser.new_page()
-                await page.goto(url, wait_until="domcontentloaded", timeout=_RENDER_GOTO_TIMEOUT_MS)
-                # Client-rendered ATS pages paint after domcontentloaded.
-                await page.wait_for_timeout(1500)
-                text = await page.evaluate("() => document.body ? document.body.innerText : ''")
-            finally:
-                await browser.close()
-    return re.sub(r"\s+", " ", text or "").strip()
-
-
 async def fetch_rendered_page_text(url: str) -> str:
     """
-    Visible text of a page rendered by headless Chromium — the fallback for
-    job pages the plain-HTTP fetch (jobs/fetchers.fetch_job_page_text) can't
-    read because the posting only exists after client-side JavaScript runs
-    (most modern ATS sites). "" on ANY failure, same contract as the plain
-    fetch — a login wall or a dead page is a normal outcome, not an error.
+    Browser rendering fallback (Playwright Chromium) is disabled in the
+    serverless Vercel runtime to stay within serverless bundle limits.
+    Plain HTTP fetch runs first; JS-only sites gracefully prompt the user
+    to paste the posting text or upload a screenshot.
     """
-    url = (url or "").strip()
-    if not url.lower().startswith(("http://", "https://")):
-        return ""
-    try:
-        return await asyncio.wait_for(_rendered_page_text(url), timeout=_RENDER_HARD_CAP_SECONDS)
-    except Exception as e:
-        logger.info(f"   Rendered page fetch failed for {url[:80]} ({type(e).__name__}: {e}) — treating as unreadable.")
-        return ""
+    return ""
 
 
 async def extract_text_from_image(image_bytes: bytes, mime: str) -> str | None:

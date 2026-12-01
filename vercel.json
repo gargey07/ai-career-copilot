@@ -1,0 +1,32 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "frontend": {
+      "root": "frontend"
+    },
+    "backend": {
+      "root": "backend",
+      "entrypoint": "api.main:app",
+      "functions": {
+        "api/main.py": {
+          "maxDuration": 300,
+          "excludeFiles": "{tests/**,logs/**,venv/**,**/__pycache__/**}"
+        }
+      }
+    }
+  },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": { "service": "backend" } },
+    { "source": "/health", "destination": { "service": "backend" } },
+    { "source": "/r/(.*)", "destination": { "service": "backend" } },
+    { "source": "/unsubscribe", "destination": { "service": "backend" } },
+    { "source": "/(.*)", "destination": { "service": "frontend" } }
+  ],
+  "schedules": {
+    "daily-pipeline": {
+      "schedule": "*/30 * * * *",
+      "path": "/api/cron/tick",
+      "requestMethod": "POST"
+    }
+  }
+}

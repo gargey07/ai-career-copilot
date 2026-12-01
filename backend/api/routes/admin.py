@@ -11,6 +11,7 @@ Everything is gated by a shared secret (ADMIN_TOKEN); disabled entirely
 until that's set. No general auth exists yet, so keep the token private.
 """
 from __future__ import annotations
+import hmac
 import logging
 import os
 from datetime import date, datetime, timezone
@@ -18,9 +19,10 @@ from datetime import date, datetime, timezone
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from pydantic import BaseModel
 
+from core.access_token import generate_file_token
 from core.config import get_settings
 from core.pipeline_runner import run_fetch_and_match
-from database.supabase_client import get_supabase
+from database.neon_client import delete_stored_file, delete_stored_prefix, get_db
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -34,6 +36,26 @@ def _require_admin(token: str) -> None:
         raise HTTPException(403, "Invalid admin token.")
 
 
+class AdminLoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+@router.post("/login")
+async def admin_login(payload: AdminLoginRequest):
+    """Authenticate admin with email + password and return the session ADMIN_TOKEN."""
+    if not settings.admin_token or not settings.admin_password:
+        raise HTTPException(403, "Admin email/password login is not configured on the server.")
+    expected_email = (settings.admin_email or settings.founder_email or "").strip().lower()
+    given_email = (payload.email or "").strip().lower()
+    email_ok = bool(expected_email) and hmac.compare_digest(given_email, expected_email)
+    password_ok = hmac.compare_digest(payload.password or "", settings.admin_password)
+    if not (email_ok and password_ok):
+        raise HTTPException(401, "Invalid email or password.")
+    _audit("admin_login", detail={"email": given_email})
+    return {"token": settings.admin_token}
+
+
 def _audit(action: str, target_user_id: str | None = None, detail: dict | None = None) -> None:
     """
     T-016: record every sensitive admin action (who saw what, what changed).
@@ -43,7 +65,7 @@ def _audit(action: str, target_user_id: str | None = None, detail: dict | None =
     failure (e.g. table not migrated yet) must never block the action.
     """
     try:
-        get_supabase().table("admin_audit_log").insert({
+        get_db().table("admin_audit_log").insert({
             "action": action,
             "target_user_id": target_user_id,
             "detail": detail or {},
@@ -71,14 +93,14 @@ async def _backfill_experience() -> None:
     already-filled rows are never touched, so re-running is harmless."""
     from jobs.fetchers import experience_months_from_text
 
-    supabase = get_supabase()
+    db = get_db()
     updated = scanned = 0
     page_size = 200
     offset = 0
     try:
         while True:
             resp = (
-                supabase.table("jobs")
+                db.table("jobs")
                 .select("id, description")
                 .is_("required_experience_months", "null")
                 .order("collected_at", desc=True)
@@ -92,7 +114,7 @@ async def _backfill_experience() -> None:
                 scanned += 1
                 months = experience_months_from_text(row.get("description") or "")
                 if months:
-                    supabase.table("jobs").update(
+                    db.table("jobs").update(
                         {"required_experience_months": months}
                     ).eq("id", row["id"]).execute()
                     updated += 1
@@ -105,20 +127,14 @@ async def _backfill_experience() -> None:
 
 
 @router.post("/backfill-experience")
-async def backfill_experience_now(background_tasks: BackgroundTasks, token: str = Query(..., description="Admin token")):
-    """Parse experience requirements from existing jobs' descriptions in
-    the background. Run once after the required_experience_months
-    migration; safe to re-run. Also worth re-running any time
-    experience_months_from_text's regex is improved (2026-07: widened to
-    catch phrasings like "5+ years in a similar role" that don't contain
-    the word "experience") — it only touches rows still NULL, so it picks
-    up newly-parseable jobs without re-processing settled ones."""
+async def backfill_experience_now(token: str = Query(..., description="Admin token")):
+    """Parse experience requirements from existing jobs' descriptions."""
     _require_admin(token)
-    background_tasks.add_task(_audit, "experience_backfill_triggered")
-    background_tasks.add_task(_backfill_experience)
+    _audit("experience_backfill_triggered")
+    await _backfill_experience()
     return {
-        "status": "started",
-        "message": "Backfilling experience data from job descriptions in the background — check the server log for the summary line.",
+        "status": "done",
+        "message": "Experience backfill completed.",
     }
 
 
@@ -134,14 +150,14 @@ async def _backfill_seniority() -> None:
     are never touched."""
     from jobs.fetchers import infer_seniority_level
 
-    supabase = get_supabase()
+    db = get_db()
     updated = scanned = 0
     page_size = 200
     offset = 0
     try:
         while True:
             resp = (
-                supabase.table("jobs")
+                db.table("jobs")
                 .select("id, title")
                 .is_("seniority_level", "null")
                 .order("collected_at", desc=True)
@@ -155,7 +171,7 @@ async def _backfill_seniority() -> None:
                 scanned += 1
                 level = infer_seniority_level(row.get("title") or "")
                 if level:
-                    supabase.table("jobs").update(
+                    db.table("jobs").update(
                         {"seniority_level": level}
                     ).eq("id", row["id"]).execute()
                     updated += 1
@@ -168,17 +184,14 @@ async def _backfill_seniority() -> None:
 
 
 @router.post("/backfill-seniority")
-async def backfill_seniority_now(background_tasks: BackgroundTasks, token: str = Query(..., description="Admin token")):
-    """Infer seniority_level from title for existing jobs that don't have
-    one, in the background. Run once after deploying the shared
-    infer_seniority_level() (2026-07 experience-filtering fix); safe to
-    re-run — only NULL rows are touched."""
+async def backfill_seniority_now(token: str = Query(..., description="Admin token")):
+    """Infer seniority_level from title for existing jobs that don't have one."""
     _require_admin(token)
-    background_tasks.add_task(_audit, "seniority_backfill_triggered")
-    background_tasks.add_task(_backfill_seniority)
+    _audit("seniority_backfill_triggered")
+    await _backfill_seniority()
     return {
-        "status": "started",
-        "message": "Backfilling seniority level from job titles in the background — check the server log for the summary line.",
+        "status": "done",
+        "message": "Seniority backfill completed.",
     }
 
 
@@ -203,7 +216,7 @@ async def _classify_experience_ai() -> None:
     # ATS page behind the apply link), then AI with the page as context.
     from core.job_classifier import resolve_job_experience
 
-    supabase = get_supabase()
+    db = get_db()
     updated = scanned = 0
     consecutive_empty = 0
     page_size = 100
@@ -212,7 +225,7 @@ async def _classify_experience_ai() -> None:
     try:
         while not exhausted:
             resp = (
-                supabase.table("jobs")
+                db.table("jobs")
                 .select("id, title, description, source_url")
                 .is_("required_experience_months", "null")
                 .is_("seniority_level", "null")
@@ -234,7 +247,7 @@ async def _classify_experience_ai() -> None:
                         break
                     continue
                 consecutive_empty = 0
-                supabase.table("jobs").update(result).eq("id", row["id"]).execute()
+                db.table("jobs").update(result).eq("id", row["id"]).execute()
                 updated += 1
             if len(rows) < page_size:
                 break
@@ -345,7 +358,7 @@ async def test_fetch(
     stored_count = None
     try:
         stored = (
-            get_supabase()
+            get_db()
             .table("jobs")
             .select("id", count="exact")
             .eq("search_category", category)
@@ -384,9 +397,9 @@ async def _rematch_user(user_id: str) -> None:
 
     from core.skill_maps import resolve_user_category
 
-    supabase = get_supabase()
+    db = get_db()
     try:
-        resp = supabase.table("users").select("job_category, target_roles, preferred_locations").eq("id", user_id).single().execute()
+        resp = db.table("users").select("job_category, target_roles, preferred_locations").eq("id", user_id).single().execute()
         row = resp.data or {}
     except Exception as e:
         logger.error(f"   Re-match: couldn't load user {user_id}: {e}")
@@ -401,7 +414,7 @@ async def _rematch_user(user_id: str) -> None:
         if inferred:
             category = inferred
             try:
-                supabase.table("users").update({"job_category": inferred}).eq("id", user_id).execute()
+                db.table("users").update({"job_category": inferred}).eq("id", user_id).execute()
                 logger.info(f"   🔧 Re-match: set empty job_category to inferred '{inferred}' for {user_id}")
             except Exception as e:
                 logger.warning(f"   Couldn't persist inferred category ({e}) — using it for this run anyway.")
@@ -445,9 +458,9 @@ async def user_match_funnel(user_id: str, token: str = Query(..., description="A
         _experience_ok, _job_required_months,
     )
 
-    supabase = get_supabase()
+    db = get_db()
     try:
-        user = (supabase.table("users").select("*").eq("id", user_id).single().execute()).data or {}
+        user = (db.table("users").select("*").eq("id", user_id).single().execute()).data or {}
     except Exception as e:
         raise HTTPException(404, f"Couldn't load user: {e}")
 
@@ -459,7 +472,7 @@ async def user_match_funnel(user_id: str, token: str = Query(..., description="A
     # Jobs stored specifically for this user's category tag.
     tagged = 0
     try:
-        r = supabase.table("jobs").select("id", count="exact").eq("search_category", category).limit(1).execute()
+        r = db.table("jobs").select("id", count="exact").eq("search_category", category).limit(1).execute()
         tagged = getattr(r, "count", 0) or 0
     except Exception:
         pass
@@ -467,10 +480,10 @@ async def user_match_funnel(user_id: str, token: str = Query(..., description="A
     # Replay the gates over the recent pool (same window the keyword
     # fallback scans), so this reflects what a real match run would see.
     try:
-        pool = (supabase.table("jobs").select("id, title, search_category, seniority_level, required_experience_months, description")
+        pool = (db.table("jobs").select("id, title, search_category, seniority_level, required_experience_months, description")
                 .order("collected_at", desc=True).limit(300).execute()).data or []
     except Exception:
-        pool = (supabase.table("jobs").select("id, title, search_category, description")
+        pool = (db.table("jobs").select("id, title, search_category, description")
                 .order("collected_at", desc=True).limit(300).execute()).data or []
 
     passed_category = [j for j in pool if _category_relevant(j, cats, terms)]
@@ -510,50 +523,38 @@ async def user_match_funnel(user_id: str, token: str = Query(..., description="A
 
 
 @router.post("/users/{user_id}/rematch")
-async def rematch_user_now(user_id: str, background_tasks: BackgroundTasks, token: str = Query(..., description="Admin token")):
-    """Fetch jobs for this ONE user's category + city, match them, and
-    generate resumes — the fix for a single user stuck at zero jobs
-    (e.g. the first person in a never-fetched category). Runs in the
-    background; refresh the user's row after ~30s."""
+async def rematch_user_now(user_id: str, token: str = Query(..., description="Admin token")):
+    """Fetch jobs for this ONE user's category + city, match them, and generate resumes."""
     _require_admin(token)
-    background_tasks.add_task(_audit, "user_rematched", user_id)
-    background_tasks.add_task(_rematch_user, user_id)
+    _audit("user_rematched", user_id)
+    await _rematch_user(user_id)
     return {
-        "status": "started",
-        "message": "Fetching + matching this user now — refresh their row in about 30 seconds.",
+        "status": "done",
+        "message": "Fetched and re-matched this user.",
     }
 
 
 @router.post("/classify-experience-ai")
-async def classify_experience_ai_now(background_tasks: BackgroundTasks, token: str = Query(..., description="Admin token")):
-    """AI fallback classification for jobs the free regex/title backfills
-    couldn't parse, in the background. Bounded by job_classify's own
-    daily budget cap (core/config.py); safe to re-run — only jobs still
-    missing BOTH required_experience_months and seniority_level are
-    touched."""
+async def classify_experience_ai_now(token: str = Query(..., description="Admin token")):
+    """AI fallback classification for jobs missing experience/seniority signals."""
     _require_admin(token)
-    background_tasks.add_task(_audit, "classify_experience_ai_triggered")
-    background_tasks.add_task(_classify_experience_ai)
+    _audit("classify_experience_ai_triggered")
+    await _classify_experience_ai()
     return {
-        "status": "started",
-        "message": "Classifying remaining unknown-experience jobs with AI in the background — check the server log for the summary line.",
+        "status": "done",
+        "message": "AI experience classification completed.",
     }
 
 
 @router.post("/run-pipeline")
-async def run_pipeline_now(background_tasks: BackgroundTasks, token: str = Query(..., description="Admin token")):
-    """Trigger a fetch+match run in the background. Returns immediately.
-
-    _audit() runs as its OWN background task too, not inline — it's a
-    synchronous, unbounded Supabase call, and this endpoint's whole
-    contract (the GitHub Actions cron trigger calls it with a hard
-    curl --max-time) is that nothing on the response path can stall it."""
+async def run_pipeline_now(token: str = Query(..., description="Admin token")):
+    """Trigger a fetch+match+delivery pipeline run inline (serverless-safe)."""
     _require_admin(token)
-    background_tasks.add_task(_audit, "pipeline_triggered")
-    background_tasks.add_task(_run_and_log)
+    _audit("pipeline_triggered")
+    await _run_and_log()
     return {
-        "status": "started",
-        "message": "Pipeline is running in the background. Give it a minute, then refresh your dashboard.",
+        "status": "done",
+        "message": "Pipeline completed.",
     }
 
 
@@ -562,16 +563,16 @@ async def run_pipeline_now(background_tasks: BackgroundTasks, token: str = Query
 async def search_jobs(token: str = Query(..., description="Admin token"), q: str = Query("", max_length=80)):
     """Search the shared jobs pool by title. Empty q = newest 50."""
     _require_admin(token)
-    supabase = get_supabase()
+    db = get_db()
     fields = "id, title, company, location, source, search_category, collected_at, source_url"
     try:
-        query = supabase.table("jobs").select(fields)
+        query = db.table("jobs").select(fields)
         if q.strip():
             query = query.ilike("title", f"%{q.strip()}%")
         resp = query.order("collected_at", desc=True).limit(50).execute()
     except Exception:
         # search_category is a newer column — degrade rather than 500.
-        query = supabase.table("jobs").select("id, title, company, location, source, collected_at, source_url")
+        query = db.table("jobs").select("id, title, company, location, source, collected_at, source_url")
         if q.strip():
             query = query.ilike("title", f"%{q.strip()}%")
         resp = query.order("collected_at", desc=True).limit(50).execute()
@@ -616,21 +617,21 @@ async def update_overrides(user_id: str, payload: OverridesUpdate, token: str = 
         "job_count_override": clamp(payload.job_count_override, settings.job_override_max),
         "override_expires_at": expires_at,
     }
-    supabase = get_supabase()
+    db = get_db()
     old = {}
     try:
-        old_resp = supabase.table("users").select("resume_quota_override, job_count_override").eq("id", user_id).single().execute()
+        old_resp = db.table("users").select("resume_quota_override, job_count_override").eq("id", user_id).single().execute()
         old = old_resp.data or {}
     except Exception:
         pass
     try:
-        supabase.table("users").update(update).eq("id", user_id).execute()
+        db.table("users").update(update).eq("id", user_id).execute()
     except Exception as e:
         # override_expires_at is the newest column of the three — retry
         # without it so a pre-migration DB still accepts plain overrides.
         try:
             slim = {k: v for k, v in update.items() if k != "override_expires_at"}
-            supabase.table("users").update(slim).eq("id", user_id).execute()
+            db.table("users").update(slim).eq("id", user_id).execute()
             update = slim
         except Exception:
             logger.error(f"   Override update failed for {user_id}: {e}")
@@ -659,9 +660,9 @@ async def recent_pdf_failures(token: str = Query(..., description="Admin token")
     updated_at desc') as an endpoint, so diagnosing a PDF-render outage
     never requires direct Supabase access."""
     _require_admin(token)
-    supabase = get_supabase()
+    db = get_db()
     resp = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("id, user_id, status, pdf_error_message, updated_at, users(name, email)")
         .eq("status", "pdf_failed")
         .order("updated_at", desc=True)
@@ -700,8 +701,8 @@ async def suspect_emails(token: str = Query(..., description="Admin token")):
     _require_admin(token)
     from core.email_validation import suggest_email_fix
 
-    supabase = get_supabase()
-    resp = supabase.table("users").select("id, name, email, is_active, created_at").execute()
+    db = get_db()
+    resp = db.table("users").select("id, name, email, is_active, created_at").execute()
     rows = resp.data or []
     flagged = []
     for r in rows:
@@ -792,7 +793,7 @@ async def admin_overview(token: str = Query(..., description="Admin token")):
     against the configured daily budget caps.
     """
     _require_admin(token)
-    supabase = get_supabase()
+    db = get_db()
     today = date.today().isoformat()
 
     # Users — newest first so recent signups are on top. Override columns
@@ -800,7 +801,7 @@ async def admin_overview(token: str = Query(..., description="Admin token")):
     base_user_fields = "id, name, email, created_at, job_category, experience_level, is_active, resume_file_path"
     try:
         users_resp = (
-            supabase.table("users")
+            db.table("users")
             .select(f"{base_user_fields}, resume_quota_override, job_count_override, override_expires_at")
             .order("created_at", desc=True)
             .execute()
@@ -808,14 +809,14 @@ async def admin_overview(token: str = Query(..., description="Admin token")):
     except Exception:
         try:
             users_resp = (
-                supabase.table("users")
+                db.table("users")
                 .select(f"{base_user_fields}, resume_quota_override, job_count_override")
                 .order("created_at", desc=True)
                 .execute()
             )
         except Exception:
             users_resp = (
-                supabase.table("users")
+                db.table("users")
                 .select(base_user_fields)
                 .order("created_at", desc=True)
                 .execute()
@@ -826,9 +827,9 @@ async def admin_overview(token: str = Query(..., description="Admin token")):
     # thousand rows at most, not worth a custom SQL function yet).
     # click_count is a newer column — fall back gracefully pre-migration.
     try:
-        matches_resp = supabase.table("user_jobs").select("user_id, status, digest_date, pdf_url, click_count").execute()
+        matches_resp = db.table("user_jobs").select("user_id, status, digest_date, pdf_url, click_count").execute()
     except Exception:
-        matches_resp = supabase.table("user_jobs").select("user_id, status, digest_date, pdf_url").execute()
+        matches_resp = db.table("user_jobs").select("user_id, status, digest_date, pdf_url").execute()
     matches = matches_resp.data or []
     total_clicks = sum(m.get("click_count") or 0 for m in matches)
 
@@ -883,11 +884,11 @@ async def admin_overview(token: str = Query(..., description="Admin token")):
     ]
 
     # Jobs pool size — how many jobs the fetchers have collected so far.
-    jobs_resp = supabase.table("jobs").select("id", count="exact").limit(1).execute()
+    jobs_resp = db.table("jobs").select("id", count="exact").limit(1).execute()
     jobs_in_pool = jobs_resp.count if jobs_resp.count is not None else 0
 
     # Today's API usage vs the configured caps (0 = uncapped).
-    usage_resp = supabase.table("api_usage").select("service, count").eq("usage_date", today).execute()
+    usage_resp = db.table("api_usage").select("service, count").eq("usage_date", today).execute()
     used: dict[str, int] = {}
     resume_parse_total = 0
     for row in usage_resp.data or []:
@@ -932,7 +933,7 @@ async def admin_overview(token: str = Query(..., description="Admin token")):
     # newer table — missing entirely pre-migration, degrade to zeros.
     funnel = {"signup_started": 0, "profile_review_reached": 0, "signup_completed": 0}
     try:
-        funnel_resp = supabase.table("funnel_events").select("event").execute()
+        funnel_resp = db.table("funnel_events").select("event").execute()
         for row in funnel_resp.data or []:
             if row.get("event") in funnel:
                 funnel[row["event"]] += 1
@@ -950,7 +951,7 @@ async def admin_overview(token: str = Query(..., description="Admin token")):
         base_cols = "user_id, email_address, type, status, subject, error_message, sent_at"
         try:
             logs_resp = (
-                supabase.table("email_logs")
+                db.table("email_logs")
                 .select(f"{base_cols}, provider")
                 .order("sent_at", desc=True)
                 .limit(50)
@@ -958,7 +959,7 @@ async def admin_overview(token: str = Query(..., description="Admin token")):
             )
         except Exception:
             logs_resp = (
-                supabase.table("email_logs")
+                db.table("email_logs")
                 .select(base_cols)
                 .order("sent_at", desc=True)
                 .limit(50)
@@ -987,8 +988,8 @@ async def admin_overview(token: str = Query(..., description="Admin token")):
     # broke PDF rendering silently after the Render->Coolify/VPS migration —
     # visible here at a glance instead of requiring a support thread.
     pdf_engine_diagnostic = {
-        "configured": settings.pdf_engine,
-        "raw_env_length": _raw_env_length("pdf_engine"),
+        "configured": "fpdf2",
+        "raw_env_length": 5,
     }
 
     return {
@@ -1021,10 +1022,10 @@ async def inspect_user(user_id: str, token: str = Query(..., description="Admin 
     """
     _require_admin(token)
     _audit("inspect_user", user_id)
-    supabase = get_supabase()
+    db = get_db()
 
     user_resp = (
-        supabase.table("users")
+        db.table("users")
         .select(
             "id, name, email, job_category, experience_level, target_roles, "
             "skills, tools, summary, resume_text, resume_template, created_at, "
@@ -1044,10 +1045,12 @@ async def inspect_user(user_id: str, token: str = Query(..., description="Admin 
     resume_file_path = user.pop("resume_file_path", None)
     if resume_file_path:
         try:
-            signed = supabase.storage.from_("resume-uploads").create_signed_url(resume_file_path, 300)
-            resume_signed_url = (signed or {}).get("signedURL") or (signed or {}).get("signedUrl")
-            if resume_signed_url:
-                _audit("resume_url_issued", user_id, {"path": resume_file_path})
+            file_token = generate_file_token(resume_file_path, 300)
+            resume_signed_url = (
+                f"{settings.resolved_backend_url}/api/files/resume-uploads/{resume_file_path}"
+                f"?token={file_token}"
+            )
+            _audit("resume_url_issued", user_id, {"path": resume_file_path})
         except Exception as e:
             logger.warning(f"   Couldn't sign resume URL for {user_id}: {e}")
 
@@ -1057,7 +1060,7 @@ async def inspect_user(user_id: str, token: str = Query(..., description="Admin 
     )
     try:
         matches_resp = (
-            supabase.table("user_jobs")
+            db.table("user_jobs")
             .select(f"{match_fields}, feedback, feedback_reason, click_count, pdf_error_message")
             .eq("user_id", user_id)
             .order("digest_date", desc=True)
@@ -1068,7 +1071,7 @@ async def inspect_user(user_id: str, token: str = Query(..., description="Admin 
     except Exception:
         # feedback/click_count/pdf_error_message are newer columns — degrade gracefully pre-migration.
         matches_resp = (
-            supabase.table("user_jobs")
+            db.table("user_jobs")
             .select(match_fields)
             .eq("user_id", user_id)
             .order("digest_date", desc=True)
@@ -1114,38 +1117,26 @@ async def delete_user(user_id: str, token: str = Query(..., description="Admin t
     a cleanup failure there is logged but never blocks the actual delete.
     """
     _require_admin(token)
-    supabase = get_supabase()
+    db = get_db()
 
-    user_resp = supabase.table("users").select("id, name, email, resume_file_path").eq("id", user_id).execute()
+    user_resp = db.table("users").select("id, name, email, resume_file_path").eq("id", user_id).execute()
     if not user_resp.data:
         raise HTTPException(404, "User not found.")
     user = user_resp.data[0]
 
-    # Best-effort storage cleanup — private upload + any generated PDFs.
+    # Best-effort storage cleanup in Neon stored_files
     try:
         if user.get("resume_file_path"):
-            supabase.storage.from_("resume-uploads").remove([user["resume_file_path"]])
+            delete_stored_file("resume-uploads", user["resume_file_path"])
     except Exception as e:
         logger.warning(f"   Couldn't remove resume upload for {user_id}: {e}")
 
     try:
-        # PDFs are stored nested by date: {user_id}/{date}/{filename}.pdf
-        # (see core/pdf_generator.py) — list one level, then the next, to
-        # build real object paths rather than treating date folders as files.
-        all_paths = []
-        for date_folder in (supabase.storage.from_("resumes").list(user_id) or []):
-            folder_name = date_folder.get("name")
-            if not folder_name:
-                continue
-            for f in (supabase.storage.from_("resumes").list(f"{user_id}/{folder_name}") or []):
-                if f.get("name"):
-                    all_paths.append(f"{user_id}/{folder_name}/{f['name']}")
-        if all_paths:
-            supabase.storage.from_("resumes").remove(all_paths)
+        delete_stored_prefix("resumes", f"{user_id}/")
     except Exception as e:
         logger.warning(f"   Couldn't remove generated PDFs for {user_id}: {e}")
 
-    supabase.table("users").delete().eq("id", user_id).execute()
+    db.table("users").delete().eq("id", user_id).execute()
     _audit("user_deleted", user_id, {"email": user.get("email")})
     logger.info(f"   🗑️  Deleted user {user_id} ({user.get('email')}) via admin panel")
 

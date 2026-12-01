@@ -14,7 +14,7 @@ from fastapi.responses import HTMLResponse
 
 from core.simple_html import render_message_page
 from core.unsubscribe import verify_unsubscribe_token
-from database.supabase_client import get_supabase
+from database.neon_client import get_db
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -34,9 +34,9 @@ async def unsubscribe(token: str = Query(...)):
             status_code=400,
         )
 
-    supabase = get_supabase()
+    db = get_db()
     try:
-        supabase.table("users").update({"is_subscribed": False}).eq("id", user_id).execute()
+        db.table("users").update({"is_subscribed": False}).eq("id", user_id).execute()
     except Exception as e:
         logger.error(f"   ❌ Unsubscribe failed for {user_id}: {e}")
         return HTMLResponse(

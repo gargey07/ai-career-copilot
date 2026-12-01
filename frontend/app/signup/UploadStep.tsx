@@ -14,7 +14,7 @@ interface UploadStepProps {
   onReady: (profile: Profile, resumeFilePath: string | null) => void;
 }
 
-const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const POLL_INTERVAL_MS = 2000;
 
 type Mode = "choose" | "url" | "loading";
@@ -63,7 +63,7 @@ export default function UploadStep({ onReady }: UploadStepProps) {
   const validateFile = (file: File): string | null => {
     const ext = file.name.toLowerCase().split(".").pop();
     if (ext !== "pdf" && ext !== "docx") return "Please upload a .pdf or .docx file.";
-    if (file.size > MAX_FILE_BYTES) return "File is too large — max 5MB.";
+    if (file.size > MAX_FILE_BYTES) return "File is too large — max 4MB.";
     return null;
   };
 
@@ -181,7 +181,7 @@ export default function UploadStep({ onReady }: UploadStepProps) {
               <UploadCloud size={24} strokeWidth={1.75} style={{ color: "var(--primary)" }} />
             </div>
             <p className="font-medium" style={{ color: "var(--text)" }}>Drag &amp; drop your resume here</p>
-            <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>or click to browse — .pdf or .docx, max 5MB</p>
+            <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>or click to browse — .pdf or .docx, max 4MB</p>
             <input
               ref={fileInputRef}
               type="file"

@@ -97,14 +97,39 @@ body {
   0%, 100% { transform: translateY(0); }
   50%       { transform: translateY(-10px); }
 }
+@keyframes float-slow {
+  0%, 100% { transform: translateY(0px) rotate(0deg); }
+  50%       { transform: translateY(-8px) rotate(0.4deg); }
+}
+@keyframes blob-drift {
+  0%, 100% { transform: translate(0px, 0px) scale(1); }
+  33%       { transform: translate(24px, -18px) scale(1.06); }
+  66%       { transform: translate(-18px, 14px) scale(0.96); }
+}
+@keyframes gradient-pan {
+  0%   { background-position: 0% 50%; }
+  50%  { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
 @keyframes shimmer {
   0%   { background-position: -400px 0; }
   100% { background-position: 400px 0; }
 }
 
-.animate-fade-in  { animation: fade-in  0.7s ease both; }
-.animate-slide-up { animation: slide-up 0.5s ease both; }
-.animate-float    { animation: float    3s ease-in-out infinite; }
+.animate-fade-in    { animation: fade-in  0.7s ease both; }
+.animate-slide-up   { animation: slide-up 0.5s ease both; }
+.animate-float      { animation: float    3s ease-in-out infinite; }
+.animate-float-slow { animation: float-slow 5.5s ease-in-out infinite; }
+.animate-blob       { animation: blob-drift 14s ease-in-out infinite; }
+.animate-gradient   { background-size: 200% 200%; animation: gradient-pan 6s ease infinite; }
+
+.card-lift {
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 240ms ease;
+}
+.card-lift:hover {
+  transform: translateY(-4px);
+  box-shadow: var(--shadow-e3);
+}
 
 /* ── Skeleton (loading state — used instead of spinners) ── */
 .skeleton {

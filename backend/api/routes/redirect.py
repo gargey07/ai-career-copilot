@@ -15,7 +15,7 @@ from fastapi import APIRouter
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from core.simple_html import render_message_page
-from database.supabase_client import get_supabase
+from database.neon_client import get_db
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -23,10 +23,10 @@ router = APIRouter()
 
 @router.get("/r/{match_id}")
 async def track_and_redirect(match_id: str):
-    supabase = get_supabase()
+    db = get_db()
 
     try:
-        resp = supabase.table("user_jobs").select("id, click_count, jobs(source_url)").eq("id", match_id).execute()
+        resp = db.table("user_jobs").select("id, click_count, jobs(source_url)").eq("id", match_id).execute()
     except Exception as e:
         logger.error(f"   ❌ Redirect lookup failed for {match_id}: {e}")
         return HTMLResponse(
@@ -63,7 +63,7 @@ async def track_and_redirect(match_id: str):
     # Best-effort click tracking — a logging failure must never block someone
     # from actually applying.
     try:
-        supabase.table("user_jobs").update({
+        db.table("user_jobs").update({
             "click_count": (row.get("click_count") or 0) + 1,
             "last_clicked_at": datetime.now(timezone.utc).isoformat(),
         }).eq("id", match_id).execute()

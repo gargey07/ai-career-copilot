@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from datetime import date
 
-from database.supabase_client import get_supabase
+from database.neon_client import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -37,11 +37,11 @@ def check_budget(service: str, daily_limit: int, amount: int = 1) -> bool:
         return True
 
     today = date.today().isoformat()
-    supabase = get_supabase()
+    db = get_db()
 
     try:
         resp = (
-            supabase.table("api_usage")
+            db.table("api_usage")
             .select("count")
             .eq("service", service)
             .eq("usage_date", today)
@@ -56,7 +56,7 @@ def check_budget(service: str, daily_limit: int, amount: int = 1) -> bool:
             )
             return False
 
-        supabase.table("api_usage").upsert(
+        db.table("api_usage").upsert(
             {"service": service, "usage_date": today, "count": current + amount},
             on_conflict="service,usage_date",
         ).execute()
@@ -78,16 +78,16 @@ def record_usage_event(service: str, amount: int = 1) -> None:
     """
     today = date.today().isoformat()
     try:
-        supabase = get_supabase()
+        db = get_db()
         resp = (
-            supabase.table("api_usage")
+            db.table("api_usage")
             .select("count")
             .eq("service", service)
             .eq("usage_date", today)
             .execute()
         )
         current = resp.data[0]["count"] if resp.data else 0
-        supabase.table("api_usage").upsert(
+        db.table("api_usage").upsert(
             {"service": service, "usage_date": today, "count": current + amount},
             on_conflict="service,usage_date",
         ).execute()

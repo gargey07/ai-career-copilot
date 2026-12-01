@@ -34,7 +34,7 @@ function ProfileEditInner() {
     }
     (async () => {
       try {
-        const res = await fetch(`${API_URL}/api/users/${userId}/profile?t=${encodeURIComponent(token)}`);
+        const res = await fetch(`${API_URL}/api/users/${userId}/profile?t=${encodeURIComponent(token)}`, { credentials: "include" });
         if (!res.ok) {
           const body = await res.json().catch(() => ({}));
           throw new Error(body.detail || "Couldn't load your profile.");

@@ -15,11 +15,17 @@ import {
   MousePointerClick,
   Trash2,
   Mail,
+  LogOut,
+  Home,
+  LayoutDashboard,
+  Search,
+  Target as TargetIconFallback,
   type LucideIcon,
 } from "lucide-react";
 import { API_URL } from "@/lib/api";
 import { BrandMark } from "@/components/BrandMark";
 import { Card, SectionCard } from "@/components/ui/Card";
+import { GlassIcon, type GlassTone } from "@/components/ui/GlassIcon";
 import { Button } from "@/components/ui/Button";
 import { Field, Input } from "@/components/ui/Field";
 import { Skeleton } from "@/components/ui/Skeleton";
@@ -103,14 +109,14 @@ interface Overview {
 const TOKEN_KEY = "acc:admin_token";
 
 // ── Small pieces ───────────────────────────────────────────────────────────────
-function StatCard({ icon: Icon, label, value }: { icon: LucideIcon; label: string; value: string | number }) {
+function StatCard({ icon: Icon, label, value, tone = "amber" }: { icon: LucideIcon; label: string; value: string | number; tone?: GlassTone }) {
   return (
     <Card className="p-5">
-      <div className="flex items-center gap-2 mb-2">
-        <Icon size={18} strokeWidth={1.75} style={{ color: "var(--primary)" }} />
+      <div className="flex items-center gap-2.5 mb-2.5">
+        <GlassIcon icon={Icon} tone={tone} size="sm" />
         <span className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>{label}</span>
       </div>
-      <div className="text-2xl font-extrabold" style={{ color: "var(--text)" }}>{value}</div>
+      <div className="text-2xl font-extrabold tabular-nums" style={{ color: "var(--text)" }}>{value}</div>
     </Card>
   );
 }
@@ -744,9 +750,8 @@ function SuspectEmailsPanel({ token }: { token: string }) {
 // surfaced at a glance instead of requiring a SQL query or log access.
 function PdfEngineBadge({ diagnostic }: { diagnostic?: PdfEngineDiagnostic }) {
   if (!diagnostic) return null;
-  const isWeasyprint = diagnostic.configured === "weasyprint";
-  const envMissing = diagnostic.raw_env_length == null;
-  const style = isWeasyprint
+  const isHealthy = diagnostic.configured === "fpdf2" || diagnostic.configured === "weasyprint";
+  const style = isHealthy
     ? { bg: "#DCFCE7", color: "#15803D", border: "#BBF7D0" }
     : { bg: "#FEE2E2", color: "#B91C1C", border: "#FECACA" };
   return (
@@ -755,10 +760,11 @@ function PdfEngineBadge({ diagnostic }: { diagnostic?: PdfEngineDiagnostic }) {
         PDF engine: {diagnostic.configured}
       </span>
       <span style={{ color: "var(--text-muted)" }}>
-        {envMissing
-          ? "PDF_ENGINE is not set on this server — using the code default."
-          : `PDF_ENGINE is set (${diagnostic.raw_env_length} chars) on this server.`}
-        {!isWeasyprint && " Chromium's system libraries are not installed in production — this will fail every PDF render."}
+        {diagnostic.configured === "fpdf2"
+          ? "Serverless pure-Python PDF engine active (no OS libraries required)."
+          : isHealthy
+            ? "WeasyPrint PDF engine active."
+            : "Unsupported PDF engine configured."}
       </span>
     </div>
   );
@@ -819,12 +825,22 @@ function OverviewSkeleton() {
 // ── Page ───────────────────────────────────────────────────────────────────────
 export default function AdminClient() {
   const [token, setToken] = useState("");
-  const [tokenInput, setTokenInput] = useState("");
+  const [emailInput, setEmailInput] = useState("");
+  const [passwordInput, setPasswordInput] = useState("");
+  const [signingIn, setSigningIn] = useState(false);
   const [overview, setOverview] = useState<Overview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [pipelineMsg, setPipelineMsg] = useState("");
   const [pipelineRunning, setPipelineRunning] = useState(false);
+  const [activeTab, setActiveTab] = useState<"overview" | "users" | "jobs" | "system">("overview");
+
+  const signOut = () => {
+    sessionStorage.removeItem(TOKEN_KEY);
+    setToken("");
+    setOverview(null);
+    setError("");
+  };
 
   const load = useCallback(async (adminToken: string) => {
     setLoading(true);
@@ -895,7 +911,30 @@ export default function AdminClient() {
     }
   };
 
-  // ── Locked state: ask for the token ──────────────────────────────────────────
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!emailInput.trim() || !passwordInput) return;
+    setSigningIn(true);
+    setError("");
+    try {
+      const res = await fetch(`${API_URL}/api/admin/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: emailInput.trim(), password: passwordInput }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || !body.token) {
+        throw new Error(body.detail || "Invalid email or password.");
+      }
+      await load(body.token);
+    } catch (err: any) {
+      setError(err.message || "Invalid email or password.");
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  // ── Locked state: ask for email & password ───────────────────────────────────
   if (!token && !loading) {
     return (
       <main className="min-h-screen flex flex-col" style={{ background: "var(--bg)", color: "var(--text)" }}>
@@ -905,24 +944,28 @@ export default function AdminClient() {
         </nav>
         <div className="flex-1 flex items-center justify-center px-4 pb-24">
           <div className="w-full max-w-sm">
-            <SectionCard icon={KeyRound} title="Founder access">
+            <SectionCard icon={KeyRound} title="Admin sign in">
               <p className="text-sm -mt-2 mb-4" style={{ color: "var(--text-muted)" }}>
-                Paste the ADMIN_TOKEN you set on the server.
+                Sign in with your admin email and password.
               </p>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (tokenInput.trim()) load(tokenInput.trim());
-                }}
-                className="space-y-4"
-              >
-                <Field label="Admin token">
+              <form onSubmit={handleLogin} className="space-y-4">
+                <Field label="Email ID">
+                  <Input
+                    type="email"
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder="you@example.com"
+                    autoFocus
+                    required
+                  />
+                </Field>
+                <Field label="Password">
                   <Input
                     type="password"
-                    value={tokenInput}
-                    onChange={(e) => setTokenInput(e.target.value)}
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
                     placeholder="••••••••••••"
-                    autoFocus
+                    required
                   />
                 </Field>
                 {error && (
@@ -931,9 +974,9 @@ export default function AdminClient() {
                     <span>{error}</span>
                   </div>
                 )}
-                <Button type="submit" variant="primary" className="w-full" disabled={!tokenInput.trim()}>
+                <Button type="submit" variant="primary" className="w-full" disabled={signingIn || !emailInput.trim() || !passwordInput}>
                   <ShieldCheck size={16} strokeWidth={1.75} />
-                  Unlock
+                  {signingIn ? "Signing in…" : "Sign in"}
                 </Button>
               </form>
             </SectionCard>
@@ -943,270 +986,435 @@ export default function AdminClient() {
     );
   }
 
-  // ── Unlocked ─────────────────────────────────────────────────────────────────
+  // ── Unlocked (Modern SaaS Sidebar + Workspace Shell) ─────────────────────────
+  const tabs: { id: "overview" | "users" | "jobs" | "system"; label: string; icon: LucideIcon; tone: GlassTone }[] = [
+    { id: "overview", label: "Overview & Funnel", icon: LayoutDashboard, tone: "blue" },
+    { id: "users", label: `Users (${overview?.totals.users ?? 0})`, icon: Users, tone: "violet" },
+    { id: "jobs", label: `Jobs & Pipeline (${overview?.totals.jobs_in_pool ?? 0})`, icon: Briefcase, tone: "amber" },
+    { id: "system", label: "System & Logs", icon: Gauge, tone: "emerald" },
+  ];
+  const currentTab = tabs.find((t) => t.id === activeTab) ?? tabs[0];
+
   return (
-    <main className="min-h-screen" style={{ background: "var(--bg)", color: "var(--text)" }}>
-      <nav className="px-6 py-4" style={{ borderBottom: "1px solid var(--border)" }}>
-        <div className="max-w-6xl mx-auto flex items-center justify-between">
+    <div className="min-h-screen flex flex-col lg:flex-row" style={{ background: "var(--bg)", color: "var(--text)" }}>
+      {/* ── Desktop Left Sidebar ── */}
+      <aside
+        className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 z-30"
+        style={{ background: "var(--surface)", borderRight: "1px solid var(--border)" }}
+      >
+        <div className="px-5 py-5 flex items-center justify-between" style={{ borderBottom: "1px solid var(--border)" }}>
           <BrandMark />
-          <div className="flex items-center gap-3">
-            <span
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold"
-              style={{ background: "#FEF3C7", color: "#B45309", border: "1px solid #FDE68A" }}
-            >
-              <ShieldCheck size={13} strokeWidth={2} />
-              Admin
-            </span>
-            <Button variant="secondary" onClick={() => load(token)} disabled={loading}>
-              <RefreshCw size={15} strokeWidth={1.75} className={loading ? "animate-spin" : ""} />
-              Refresh
-            </Button>
+          <span
+            className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider"
+            style={{ background: "#FEF3C7", color: "#B45309" }}
+          >
+            Admin
+          </span>
+        </div>
+
+        <div className="flex-1 px-3 py-5 space-y-6 overflow-y-auto">
+          <div>
+            <div className="px-3 mb-2 text-[11px] font-bold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+              Workspace
+            </div>
+            <div className="space-y-1">
+              {tabs.map((tab) => {
+                const active = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className="group w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all text-left"
+                    style={{
+                      background: active ? "var(--surface-muted)" : "transparent",
+                      color: active ? "var(--text)" : "var(--text-muted)",
+                    }}
+                  >
+                    <GlassIcon icon={tab.icon} tone={active ? tab.tone : "slate"} size="sm" />
+                    <span className="truncate">{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
+            <div className="px-3 mb-2 text-[11px] font-bold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+              Quick Links
+            </div>
+            <div className="space-y-1">
+              <a
+                href="/admin/inspect"
+                className="group flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-medium transition hover:bg-[var(--surface-muted)]"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <GlassIcon icon={Search} tone="violet" size="sm" />
+                <span>Inspect Quality</span>
+              </a>
+              <a
+                href="/dashboard"
+                className="group flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-medium transition hover:bg-[var(--surface-muted)]"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <GlassIcon icon={TargetIconFallback} tone="emerald" size="sm" />
+                <span>User Dashboard</span>
+              </a>
+              <a
+                href="/"
+                className="group flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-medium transition hover:bg-[var(--surface-muted)]"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <GlassIcon icon={Home} tone="amber" size="sm" />
+                <span>Public Website</span>
+              </a>
+            </div>
           </div>
         </div>
-      </nav>
 
-      <div className="max-w-6xl mx-auto px-6 py-10 space-y-8">
+        <div className="p-4 space-y-3" style={{ borderTop: "1px solid var(--border)" }}>
+          <div className="px-2">
+            <div className="text-xs font-semibold truncate" style={{ color: "var(--text)" }}>gargey@dctwu.com</div>
+            <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>Powered by dctwu.com</div>
+          </div>
+          <button
+            type="button"
+            onClick={signOut}
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold transition hover:bg-[var(--surface-muted)]"
+            style={{ border: "1px solid var(--border)", color: "var(--text-muted)" }}
+          >
+            <LogOut size={14} /> Sign out
+          </button>
+        </div>
+      </aside>
+
+      {/* ── Main Content Area ── */}
+      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+        {/* Top Bar */}
+        <header
+          className="sticky top-0 z-20 px-5 sm:px-8 py-4 backdrop-blur-xl"
+          style={{ background: "rgba(248, 250, 252, 0.86)", borderBottom: "1px solid var(--border)" }}
+        >
+          <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="lg:hidden"><BrandMark /></div>
+              <div className="hidden lg:flex items-center gap-2.5">
+                <GlassIcon icon={currentTab.icon} tone={currentTab.tone} size="sm" />
+                <h1 className="text-base font-bold" style={{ color: "var(--text)" }}>{currentTab.label}</h1>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <span
+                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold"
+                style={{ background: "#DCFCE7", color: "#15803D" }}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-pulse" />
+                Neon DB Live
+              </span>
+              <Button variant="secondary" onClick={() => load(token)} disabled={loading}>
+                <RefreshCw size={14} strokeWidth={1.75} className={loading ? "animate-spin" : ""} />
+                Refresh
+              </Button>
+              <button
+                type="button"
+                onClick={signOut}
+                className="lg:hidden inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold"
+                style={{ border: "1px solid var(--border)", color: "var(--text-muted)" }}
+              >
+                <LogOut size={14} />
+              </button>
+            </div>
+          </div>
+
+          {/* Mobile Tabs + Links */}
+          <div className="lg:hidden mt-3 flex flex-wrap gap-1.5">
+            {tabs.map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold transition"
+                  style={{
+                    background: active ? "var(--text)" : "var(--surface)",
+                    color: active ? "#FFFFFF" : "var(--text-muted)",
+                    border: `1px solid ${active ? "var(--text)" : "var(--border)"}`,
+                  }}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+        </header>
+
+        <div className="max-w-6xl mx-auto w-full flex-1 px-5 sm:px-8 py-8 space-y-8">
         {loading || !overview ? (
           <OverviewSkeleton />
         ) : (
           <>
-            {/* Totals */}
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
-              <StatCard icon={Users} label="Users" value={overview.totals.users} />
-              <StatCard icon={Gauge} label="Active" value={overview.totals.active_users} />
-              <StatCard icon={Briefcase} label="Jobs in pool" value={overview.totals.jobs_in_pool} />
-              <StatCard icon={Send} label="Matches delivered" value={overview.totals.matches_delivered} />
-              <StatCard icon={MousePointerClick} label="Apply clicks" value={overview.totals.apply_clicks} />
-            </div>
-
-            {/* Signup funnel — where people actually drop off, not just who finished */}
-            <SectionCard icon={Users} title="Signup funnel">
-              <FunnelBar funnel={overview.funnel} />
-            </SectionCard>
-
-            {/* API budgets */}
-            <SectionCard
-              icon={Gauge}
-              title={`API usage today (${overview.usage_date})`}
-              action={
-                <div className="flex flex-wrap items-center gap-3">
-                  <Button variant="secondary" onClick={runPipeline} disabled={pipelineRunning}>
-                    <Play size={15} strokeWidth={1.75} />
-                    {pipelineRunning ? "Starting…" : "Run pipeline now"}
-                  </Button>
-                  {/* One-time-ish backfills for the existing job pool — safe to
-                      re-run (only touches NULL rows). Re-run experience after
-                      any change to experience_months_from_text's regex. */}
-                  <Button variant="secondary" onClick={backfillExperience} disabled={pipelineRunning}>
-                    Backfill experience
-                  </Button>
-                  <Button variant="secondary" onClick={backfillSeniority} disabled={pipelineRunning}>
-                    Backfill seniority
-                  </Button>
-                  {/* AI fallback for whatever's left after the two free
-                      backfills above — phrasing like "recent graduates
-                      welcome" that no regex/keyword list can enumerate.
-                      Budget-capped (job_classify_daily_limit), safe to re-run. */}
-                  <Button variant="secondary" onClick={classifyExperienceAi} disabled={pipelineRunning}>
-                    Classify experience (AI)
-                  </Button>
-                  <Button variant="secondary" onClick={probeProviders} disabled={probing}>
-                    <RefreshCw size={15} strokeWidth={1.75} className={probing ? "animate-spin" : ""} />
-                    {probing ? "Testing…" : "Test AI providers"}
-                  </Button>
+            {activeTab === "overview" && (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
+                  <StatCard icon={Users} label="Users" value={overview.totals.users} tone="blue" />
+                  <StatCard icon={Gauge} label="Active" value={overview.totals.active_users} tone="emerald" />
+                  <StatCard icon={Briefcase} label="Jobs in pool" value={overview.totals.jobs_in_pool} tone="amber" />
+                  <StatCard icon={Send} label="Matches delivered" value={overview.totals.matches_delivered} tone="violet" />
+                  <StatCard icon={MousePointerClick} label="Apply clicks" value={overview.totals.apply_clicks} tone="rose" />
                 </div>
-              }
-            >
-              <div className="space-y-5">
-                {overview.api_usage.map((row) => <UsageBar key={row.service} row={row} />)}
-              </div>
-              {pipelineMsg && (
-                <p className="mt-5 text-sm rounded-md px-4 py-3" style={{ background: "var(--surface-muted)", color: "var(--text)" }}>
-                  {pipelineMsg}
-                </p>
-              )}
-              {probeResults && (
-                <div className="mt-5 space-y-2">
-                  {probeResults.map((r) => (
-                    <div key={r.provider} className="flex items-baseline gap-2 text-sm p-2 rounded-md" style={{ background: "var(--surface-muted)" }}>
-                      <span className="font-semibold shrink-0" style={{ color: r.ok ? "#15803D" : "#B91C1C" }}>
-                        {r.ok ? "✓" : "✗"} {r.provider}
-                      </span>
-                      <span className="text-xs font-mono break-all" style={{ color: "var(--text-muted)" }}>{r.detail}</span>
+
+                <SectionCard icon={Users} iconTone="blue" title="Signup funnel">
+                  <FunnelBar funnel={overview.funnel} />
+                </SectionCard>
+
+                <SectionCard icon={FileText} iconTone="emerald" title="PDF Engine & System Health">
+                  <PdfEngineBadge diagnostic={overview.pdf_engine} />
+                  <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    Last refreshed: {new Date(overview.generated_at).toLocaleString()} · Powered by dctwu.com
+                  </p>
+                </SectionCard>
+              </>
+            )}
+
+            {activeTab === "jobs" && (
+              <>
+                <SectionCard icon={Play} iconTone="amber" title="Pipeline controls">
+                  <p className="text-sm mb-4" style={{ color: "var(--text-muted)" }}>
+                    Trigger job collection, matching, or one-time pool backfills on demand.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Button variant="primary" onClick={runPipeline} disabled={pipelineRunning}>
+                      <Play size={15} strokeWidth={1.75} />
+                      {pipelineRunning ? "Starting…" : "Run pipeline now"}
+                    </Button>
+                    <Button variant="secondary" onClick={backfillExperience} disabled={pipelineRunning}>
+                      Backfill experience
+                    </Button>
+                    <Button variant="secondary" onClick={backfillSeniority} disabled={pipelineRunning}>
+                      Backfill seniority
+                    </Button>
+                    <Button variant="secondary" onClick={classifyExperienceAi} disabled={pipelineRunning}>
+                      Classify experience (AI)
+                    </Button>
+                  </div>
+                  {pipelineMsg && (
+                    <p className="mt-4 text-sm rounded-md px-4 py-3" style={{ background: "var(--surface-muted)", color: "var(--text)" }}>
+                      {pipelineMsg}
+                    </p>
+                  )}
+                </SectionCard>
+
+                <SectionCard icon={Briefcase} iconTone="violet" title="Test job fetch">
+                  <p className="text-sm mb-3" style={{ color: "var(--text-muted)" }}>
+                    Live-check what Adzuna returns for a category&apos;s pipeline queries and whether our title filter keeps them.
+                  </p>
+                  <TestFetchPanel token={token} />
+                </SectionCard>
+
+                <SectionCard icon={Briefcase} iconTone="blue" title="Jobs pool">
+                  <JobsPoolSearch token={token} />
+                </SectionCard>
+              </>
+            )}
+
+            {activeTab === "system" && (
+              <>
+                <SectionCard
+                  icon={Gauge}
+                  iconTone="emerald"
+                  title={`API usage today (${overview.usage_date})`}
+                  action={
+                    <Button variant="secondary" onClick={probeProviders} disabled={probing}>
+                      <RefreshCw size={15} strokeWidth={1.75} className={probing ? "animate-spin" : ""} />
+                      {probing ? "Testing…" : "Test AI providers"}
+                    </Button>
+                  }
+                >
+                  <div className="space-y-5">
+                    {overview.api_usage.map((row) => <UsageBar key={row.service} row={row} />)}
+                  </div>
+                  {probeResults && (
+                    <div className="mt-5 space-y-2">
+                      {probeResults.map((r) => (
+                        <div key={r.provider} className="flex items-baseline gap-2 text-sm p-2 rounded-md" style={{ background: "var(--surface-muted)" }}>
+                          <span className="font-semibold shrink-0" style={{ color: r.ok ? "#15803D" : "#B91C1C" }}>
+                            {r.ok ? "✓" : "✗"} {r.provider}
+                          </span>
+                          <span className="text-xs font-mono break-all" style={{ color: "var(--text-muted)" }}>{r.detail}</span>
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              )}
-            </SectionCard>
+                  )}
+                </SectionCard>
 
-            <PdfFailuresPanel token={token} pdfEngine={overview.pdf_engine} />
+                <PdfFailuresPanel token={token} pdfEngine={overview.pdf_engine} />
 
-            <SuspectEmailsPanel token={token} />
+                <SectionCard icon={Mail} iconTone="violet" title="Recent emails">
+                  {!overview.email_history || overview.email_history.length === 0 ? (
+                    <EmptyState
+                      icon={Mail}
+                      title="No emails logged yet"
+                      description="Every digest attempt (sent or failed) will appear here."
+                    />
+                  ) : (
+                    <div className="overflow-x-auto -mx-2">
+                      <table className="w-full text-sm" style={{ minWidth: 640 }}>
+                        <thead>
+                          <tr className="text-left text-xs uppercase tracking-wide" style={{ color: "var(--text-muted)" }}>
+                            <th className="px-2 py-2 font-semibold">Sent at</th>
+                            <th className="px-2 py-2 font-semibold">To</th>
+                            <th className="px-2 py-2 font-semibold">Type</th>
+                            <th className="px-2 py-2 font-semibold">Status</th>
+                            <th className="px-2 py-2 font-semibold">Via</th>
+                            <th className="px-2 py-2 font-semibold">Detail</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {overview.email_history.map((row, i) => (
+                            <tr key={i} style={{ borderTop: "1px solid var(--border)" }}>
+                              <td className="px-2 py-2.5 text-xs whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+                                {row.sent_at ? new Date(row.sent_at).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "—"}
+                              </td>
+                              <td className="px-2 py-2.5 text-xs" style={{ color: "var(--text)" }}>{row.user_email}</td>
+                              <td className="px-2 py-2.5 text-xs" style={{ color: "var(--text-muted)" }}>{row.type?.replace(/_/g, " ")}</td>
+                              <td className="px-2 py-2.5">
+                                <span
+                                  className="text-xs font-semibold"
+                                  style={{ color: row.status === "sent" ? "var(--success)" : "var(--coral)" }}
+                                >
+                                  {row.status}
+                                </span>
+                              </td>
+                              <td className="px-2 py-2.5 text-xs" style={{ color: "var(--text-muted)" }}>{row.provider || "—"}</td>
+                              <td className="px-2 py-2.5 text-xs" style={{ color: "var(--text-muted)" }}>
+                                <div>{row.subject || "—"}</div>
+                                {row.error_message && (
+                                  <div
+                                    className="mt-0.5"
+                                    style={{ color: row.status === "sent" ? "var(--text-muted)" : "var(--coral)" }}
+                                  >
+                                    {row.error_message}
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </SectionCard>
+              </>
+            )}
 
-            {/* Users */}
-            <SectionCard icon={Users} title="Users">
-              {overview.users.length === 0 ? (
-                <EmptyState
-                  icon={Users}
-                  title="No users yet"
-                  description="Signups will show up here the moment someone confirms a profile."
-                />
-              ) : (
-                <div className="overflow-x-auto -mx-2">
-                  <table className="w-full text-sm" style={{ minWidth: 900 }}>
-                    <thead>
-                      <tr className="text-left text-xs uppercase tracking-wide" style={{ color: "var(--text-muted)" }}>
-                        <th className="px-2 py-2 font-semibold">User</th>
-                        <th className="px-2 py-2 font-semibold">Category</th>
-                        <th className="px-2 py-2 font-semibold">Resume</th>
-                        <th className="px-2 py-2 font-semibold text-right">Today</th>
-                        <th className="px-2 py-2 font-semibold text-right">Total</th>
-                        <th className="px-2 py-2 font-semibold text-right">PDFs</th>
-                        <th className="px-2 py-2 font-semibold text-right">Applied</th>
-                        <th className="px-2 py-2 font-semibold text-right">Interviews</th>
-                        <th className="px-2 py-2 font-semibold text-right">Offers</th>
-                        <th className="px-2 py-2 font-semibold">Last digest</th>
-                        <th className="px-2 py-2 font-semibold" title="Per-user limits: AI resumes/day · jobs/day (blank = default)">Limits</th>
-                        <th className="px-2 py-2 font-semibold" />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {overview.users.map((u) => (
-                        <tr key={u.id} style={{ borderTop: "1px solid var(--border)" }}>
-                          <td className="px-2 py-3">
-                            <div className="font-medium" style={{ color: "var(--text)" }}>{u.name}</div>
-                            <div className="text-xs" style={{ color: "var(--text-muted)" }}>{u.email}</div>
-                            {u.email_suspect && (
-                              <div className="text-xs mt-0.5 font-medium" style={{ color: "#B91C1C" }}>
-                                ⚠ {u.email_suspect} Every email to this address bounces — fix or delete this user.
-                              </div>
-                            )}
-                          </td>
-                          <td className="px-2 py-3" style={{ color: "var(--text-muted)" }}>
-                            {u.job_category.replace(/_/g, " ")}
-                          </td>
-                          <td className="px-2 py-3">
-                            {u.has_resume ? (
-                              <span className="inline-flex items-center gap-1 text-xs font-medium" style={{ color: "var(--success)" }}>
-                                <FileText size={13} strokeWidth={2} /> Uploaded
-                              </span>
-                            ) : (
-                              <span className="text-xs" style={{ color: "var(--text-muted)" }}>Manual</span>
-                            )}
-                          </td>
-                          <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.matches_today}</td>
-                          <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.matches_total}</td>
-                          <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.resumes_ready}</td>
-                          <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.applied}</td>
-                          <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.interviewing}</td>
-                          <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.offered}</td>
-                          <td className="px-2 py-3 text-xs" style={{ color: "var(--text-muted)" }}>{u.last_digest_date || "—"}</td>
-                          <td className="px-2 py-3">
-                            <OverridesEditor token={token} user={u} onSaved={() => load(token)} />
-                          </td>
-                          <td className="px-2 py-3">
-                            <div className="flex flex-col gap-1">
-                              <a
-                                href={u.dashboard_token ? `/dashboard?t=${encodeURIComponent(u.dashboard_token)}` : "/dashboard"}
-                                className="text-xs font-medium hover:underline"
-                                style={{ color: "var(--primary)" }}
-                              >
-                                View dashboard
-                              </a>
-                              <a
-                                href={`/admin/inspect?user_id=${u.id}`}
-                                className="text-xs font-medium hover:underline"
-                                style={{ color: "var(--text-muted)" }}
-                                title="See the real matches + AI resume text for this user"
-                              >
-                                Inspect quality
-                              </a>
-                              <RematchButton token={token} userId={u.id} />
-                              <DeleteUserButton token={token} userId={u.id} email={u.email} onDeleted={() => load(token)} />
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </SectionCard>
+            {activeTab === "users" && (
+              <>
+                <SuspectEmailsPanel token={token} />
 
-            {/* Email history — did each digest actually go out? (T-015) */}
-            {/* Jobs pool search (T-023) — QA the fetchers per category */}
-            <SectionCard icon={Briefcase} title="Jobs pool">
-              <JobsPoolSearch token={token} />
-            </SectionCard>
-
-            <SectionCard icon={Briefcase} title="Test job fetch">
-              <p className="text-sm mb-3" style={{ color: "var(--text-muted)" }}>
-                Live-check what Adzuna returns for a category&apos;s pipeline queries and
-                whether our title filter keeps them — the &quot;why does this user have no
-                jobs?&quot; answer machine. Costs one Adzuna call per query.
-              </p>
-              <TestFetchPanel token={token} />
-            </SectionCard>
-
-            <SectionCard icon={Mail} title="Recent emails">
-              {!overview.email_history || overview.email_history.length === 0 ? (
-                <EmptyState
-                  icon={Mail}
-                  title="No emails logged yet"
-                  description="Every digest attempt (sent or failed) will appear here."
-                />
-              ) : (
-                <div className="overflow-x-auto -mx-2">
-                  <table className="w-full text-sm" style={{ minWidth: 640 }}>
-                    <thead>
-                      <tr className="text-left text-xs uppercase tracking-wide" style={{ color: "var(--text-muted)" }}>
-                        <th className="px-2 py-2 font-semibold">Sent at</th>
-                        <th className="px-2 py-2 font-semibold">To</th>
-                        <th className="px-2 py-2 font-semibold">Type</th>
-                        <th className="px-2 py-2 font-semibold">Status</th>
-                        <th className="px-2 py-2 font-semibold">Via</th>
-                        <th className="px-2 py-2 font-semibold">Detail</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {overview.email_history.map((row, i) => (
-                        <tr key={i} style={{ borderTop: "1px solid var(--border)" }}>
-                          <td className="px-2 py-2.5 text-xs whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
-                            {row.sent_at ? new Date(row.sent_at).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "—"}
-                          </td>
-                          <td className="px-2 py-2.5 text-xs" style={{ color: "var(--text)" }}>{row.user_email}</td>
-                          <td className="px-2 py-2.5 text-xs" style={{ color: "var(--text-muted)" }}>{row.type?.replace(/_/g, " ")}</td>
-                          <td className="px-2 py-2.5">
-                            <span
-                              className="text-xs font-semibold"
-                              style={{ color: row.status === "sent" ? "var(--success)" : "var(--coral)" }}
-                            >
-                              {row.status}
-                            </span>
-                          </td>
-                          <td className="px-2 py-2.5 text-xs" style={{ color: "var(--text-muted)" }}>{row.provider || "—"}</td>
-                          <td className="px-2 py-2.5 text-xs" style={{ color: "var(--text-muted)" }}>
-                            <div>{row.subject || "—"}</div>
-                            {row.error_message && (
-                              <div
-                                className="mt-0.5"
-                                style={{ color: row.status === "sent" ? "var(--text-muted)" : "var(--coral)" }}
-                                title={row.status === "sent" ? "Provider's acceptance response — proves the message was actually accepted for delivery, not just that the API call didn't error" : "Failure detail"}
-                              >
-                                {row.error_message}
-                              </div>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </SectionCard>
+                <SectionCard icon={Users} iconTone="blue" title="Users">
+                  {overview.users.length === 0 ? (
+                    <EmptyState
+                      icon={Users}
+                      title="No users yet"
+                      description="Signups will show up here the moment someone confirms a profile."
+                    />
+                  ) : (
+                    <div className="overflow-x-auto -mx-2">
+                      <table className="w-full text-sm" style={{ minWidth: 900 }}>
+                        <thead>
+                          <tr className="text-left text-xs uppercase tracking-wide" style={{ color: "var(--text-muted)" }}>
+                            <th className="px-2 py-2 font-semibold">User</th>
+                            <th className="px-2 py-2 font-semibold">Category</th>
+                            <th className="px-2 py-2 font-semibold">Resume</th>
+                            <th className="px-2 py-2 font-semibold text-right">Today</th>
+                            <th className="px-2 py-2 font-semibold text-right">Total</th>
+                            <th className="px-2 py-2 font-semibold text-right">PDFs</th>
+                            <th className="px-2 py-2 font-semibold text-right">Applied</th>
+                            <th className="px-2 py-2 font-semibold text-right">Interviews</th>
+                            <th className="px-2 py-2 font-semibold text-right">Offers</th>
+                            <th className="px-2 py-2 font-semibold">Last digest</th>
+                            <th className="px-2 py-2 font-semibold" title="Per-user limits: AI resumes/day · jobs/day (blank = default)">Limits</th>
+                            <th className="px-2 py-2 font-semibold" />
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {overview.users.map((u) => (
+                            <tr key={u.id} style={{ borderTop: "1px solid var(--border)" }}>
+                              <td className="px-2 py-3">
+                                <div className="font-medium" style={{ color: "var(--text)" }}>{u.name}</div>
+                                <div className="text-xs" style={{ color: "var(--text-muted)" }}>{u.email}</div>
+                                {u.email_suspect && (
+                                  <div className="text-xs mt-0.5 font-medium" style={{ color: "#B91C1C" }}>
+                                    ⚠ {u.email_suspect} Every email to this address bounces — fix or delete this user.
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-2 py-3" style={{ color: "var(--text-muted)" }}>
+                                {u.job_category.replace(/_/g, " ")}
+                              </td>
+                              <td className="px-2 py-3">
+                                {u.has_resume ? (
+                                  <span className="inline-flex items-center gap-1 text-xs font-medium" style={{ color: "var(--success)" }}>
+                                    <FileText size={13} strokeWidth={2} /> Uploaded
+                                  </span>
+                                ) : (
+                                  <span className="text-xs" style={{ color: "var(--text-muted)" }}>Manual</span>
+                                )}
+                              </td>
+                              <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.matches_today}</td>
+                              <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.matches_total}</td>
+                              <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.resumes_ready}</td>
+                              <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.applied}</td>
+                              <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.interviewing}</td>
+                              <td className="px-2 py-3 text-right tabular-nums" style={{ color: "var(--text)" }}>{u.offered}</td>
+                              <td className="px-2 py-3 text-xs" style={{ color: "var(--text-muted)" }}>{u.last_digest_date || "—"}</td>
+                              <td className="px-2 py-3">
+                                <OverridesEditor token={token} user={u} onSaved={() => load(token)} />
+                              </td>
+                              <td className="px-2 py-3">
+                                <div className="flex flex-col gap-1">
+                                  <a
+                                    href={u.dashboard_token ? `/dashboard?t=${encodeURIComponent(u.dashboard_token)}` : "/dashboard"}
+                                    className="text-xs font-medium hover:underline"
+                                    style={{ color: "var(--primary)" }}
+                                  >
+                                    View dashboard
+                                  </a>
+                                  <a
+                                    href={`/admin/inspect?user_id=${u.id}`}
+                                    className="text-xs font-medium hover:underline"
+                                    style={{ color: "var(--text-muted)" }}
+                                    title="See the real matches + AI resume text for this user"
+                                  >
+                                    Inspect quality
+                                  </a>
+                                  <RematchButton token={token} userId={u.id} />
+                                  <DeleteUserButton token={token} userId={u.id} email={u.email} onDeleted={() => load(token)} />
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </SectionCard>
+              </>
+            )}
           </>
         )}
       </div>
-    </main>
+
+      <footer className="px-6 py-6 text-center text-xs" style={{ borderTop: "1px solid var(--border)", color: "var(--text-muted)" }}>
+        AI Career Copilot · Powered by{" "}
+        <a href="https://dctwu.com" target="_blank" rel="noopener noreferrer" className="hover:underline" style={{ color: "var(--text)" }}>
+          dctwu.com
+        </a>{" "}
+        · gargey@dctwu.com
+      </footer>
+      </div>
+    </div>
   );
 }

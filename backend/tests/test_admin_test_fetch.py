@@ -48,7 +48,7 @@ def _patch(monkeypatch, titles_by_query, stored_count=7, budget_ok=True):
     monkeypatch.setattr(admin_module.settings, "admin_token", "secret")
     monkeypatch.setattr(admin_module.settings, "adzuna_app_id", "id")
     monkeypatch.setattr(admin_module.settings, "adzuna_app_key", "key")
-    monkeypatch.setattr(admin_module, "get_supabase", lambda: _FakeSupabase(stored_count))
+    monkeypatch.setattr(admin_module, "get_db", lambda: _FakeSupabase(stored_count))
 
     async def fake_probe(query, country, where):
         return titles_by_query.get(query, [])

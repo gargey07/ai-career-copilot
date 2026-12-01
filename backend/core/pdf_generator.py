@@ -1,75 +1,67 @@
 """
-PDF Resume Generator — Phase 7
-────────────────────────────────────────────────────────────
-Converts AI-optimized resume text → beautiful HTML → PDF using Playwright.
-Stores PDFs in Supabase Storage and returns a public URL.
+PDF Resume Generator — Serverless Pure-Python Edition (fpdf2)
+─────────────────────────────────────────────────────────────
+Converts AI-optimized resume text into clean, ATS-parseable PDFs using
+pure-Python `fpdf2` (zero OS libraries, zero Chromium, ~20ms render) and
+stores them in Neon `stored_files` (`bucket='resumes'`).
 
-Flow:
-  1. Fetch optimized_resume_text from user_jobs
-  2. Parse plain text into structured sections
-  3. Render into HTML resume template (Jinja2)
-  4. Playwright renders HTML → PDF (60s timeout, one at a time process-wide)
-  5. Upload PDF to Supabase Storage
-  6. Update user_jobs.pdf_url + status = 'pdf_ready' — or, on any failure,
-     status = 'pdf_failed' + pdf_error_message (never left stuck)
-
-Run standalone:
-    PYTHONPATH=. python3 core/pdf_generator.py
+HTML preview (`render_resume_html`) still uses Jinja2 templates for the
+live onboarding template picker (`POST /api/resumes/preview`).
 """
 from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 from datetime import date
 from pathlib import Path
 from typing import Optional
 
+from fpdf import FPDF
 from jinja2 import Environment, FileSystemLoader
-from playwright.async_api import async_playwright
 
 from core.config import get_settings
-from database.supabase_client import get_supabase
+from database.neon_client import get_db, save_stored_file
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
 TEMPLATES_DIR = Path(__file__).parent.parent / "templates"
-TMP_DIR = Path(__file__).parent.parent / "tmp"
 
-# A Chromium render that never finishes must not leave a match stuck
-# forever — cap it and always resolve to pdf_ready or pdf_failed.
-PDF_GENERATION_TIMEOUT_SECONDS = 60
-
-# Render's free tier is a single 0.1-CPU / 512MB instance running one
-# uvicorn worker (see render.yaml — no --workers flag). This in-process
-# lock is therefore sufficient (not distributed) to stop the nightly
-# pipeline and an instant-first-match background task from launching two
-# Chromium processes at once and OOM-killing the instance.
+# Retained as an async lock for caller compatibility
 _pdf_lock = asyncio.Lock()
 
+_EMPTY_PARENS_RE = re.compile(r"\(\s*[-–—]?\s*\)")
 
-# ── Resume Text Parser ────────────────────────────────────────────────────────
+_UNICODE_REPLACEMENTS = str.maketrans({
+    "\u2014": "-",   # em dash
+    "\u2013": "-",   # en dash
+    "\u2212": "-",   # minus
+    "\u2022": "-",   # bullet
+    "\u25b8": ">",   # triangle bullet
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2026": "...",
+    "\u00a0": " ",
+    "\u00b7": "|",
+})
 
-# The AI is told never to write placeholder dates, but older stored resumes
-# (and occasional model slips) contain literal "( - )" / "(-)" artifacts
-# where the original resume had no dates. Strip them rather than printing
-# them on the final PDF.
-_EMPTY_PARENS_RE = re.compile(r'\(\s*[-–—]?\s*\)')
+
+def _pdf_safe(text: str) -> str:
+    """Normalize Unicode punctuation so core PDF fonts never raise encoding errors."""
+    cleaned = (text or "").translate(_UNICODE_REPLACEMENTS)
+    cleaned = cleaned.replace("\u20b9", "Rs. ").replace("\u20ac", "EUR ").replace("\u00a3", "GBP ")
+    return cleaned.encode("latin-1", "ignore").decode("latin-1")
 
 
 def _strip_empty_parens(text: str) -> str:
-    return _EMPTY_PARENS_RE.sub('', text).strip()
+    return _EMPTY_PARENS_RE.sub("", text).strip()
 
 
+# ── Resume Text Parser ────────────────────────────────────────────────────────
 def _parse_pipe_experience(lines: list[str]) -> list[dict]:
-    """
-    Parse the strict pipe format the optimizer prompt now requests:
-        Job Title | Company | Dates
-        - bullet
-    Returns [] if no pipe headers found (caller falls back to heuristics).
-    """
     blocks: list[dict] = []
     current: Optional[dict] = None
     for line in lines:
@@ -87,7 +79,7 @@ def _parse_pipe_experience(lines: list[str]) -> list[dict]:
                 "bullets": [],
             }
         elif line.startswith(("-", "•", "▸", "*")) and current:
-            bullet = re.sub(r'^[-•▸\*]\s*', '', line).strip()
+            bullet = re.sub(r"^[-•▸\*]\s*", "", line).strip()
             if bullet:
                 current["bullets"].append(bullet)
         elif current and not current["bullets"] and not current["company"]:
@@ -98,67 +90,47 @@ def _parse_pipe_experience(lines: list[str]) -> list[dict]:
 
 
 def _parse_experience_blocks(lines: list[str]) -> list[dict]:
-    """Parse experience section lines into structured blocks."""
-    # Strict pipe format first (what the optimizer prompt now requests) —
-    # far more reliable than the header-shape heuristics below, which
-    # mis-split titles/companies on free-form AI output.
     pipe_blocks = _parse_pipe_experience(lines)
     if pipe_blocks:
         return pipe_blocks
 
     blocks = []
     current: Optional[dict] = None
-
     for line in lines:
         line = _strip_empty_parens(line.strip())
         if not line:
             continue
-
-        # Detect role header: "Title — Company, Location  (dates)"
-        if re.match(r'^[A-Z][^•\-]{5,}(—|-–|–)\s*.+', line) or (
-            len(line) < 80 and not line.startswith("•") and not line.startswith("-")
-            and not line.startswith("▸") and "  " in line
+        if re.match(r"^[A-Z][^•\-]{5,}(—|-–|–)\s*.+", line) or (
+            len(line) < 80 and not line.startswith(("•", "-", "▸")) and "  " in line
         ):
             if current:
                 blocks.append(current)
-            # Try to extract dates
-            dates_match = re.search(r'\((.+?)\)\s*$', line)
+            dates_match = re.search(r"\((.+?)\)\s*$", line)
             dates = dates_match.group(1) if dates_match else ""
-            clean_line = re.sub(r'\s*\(.+?\)\s*$', '', line).strip()
-
-            # Split on — or –
-            parts = re.split(r'\s*[—–-]{1,2}\s*', clean_line, maxsplit=1)
+            clean_line = re.sub(r"\s*\(.+?\)\s*$", "", line).strip()
+            parts = re.split(r"\s*[—–-]{1,2}\s*", clean_line, maxsplit=1)
             title = parts[0].strip()
             company = parts[1].strip() if len(parts) > 1 else ""
-
             current = {"title": title, "company": company, "dates": dates, "bullets": []}
-
         elif line.startswith(("•", "-", "▸", "*")) and current:
-            bullet = re.sub(r'^[•\-▸\*]\s*', '', line).strip()
+            bullet = re.sub(r"^[•\-▸\*]\s*", "", line).strip()
             if bullet:
                 current["bullets"].append(bullet)
-
         elif current and current.get("title") and not current.get("company"):
-            # Second line might be the company/location line
             if not line.startswith(("•", "-", "▸")):
                 current["company"] = line
-
     if current:
         blocks.append(current)
-
     return blocks
 
 
 def _parse_skills(lines: list[str]) -> list[dict]:
-    """Parse skills lines into label: value pairs."""
     parsed = []
     for line in lines:
         line = line.strip()
         if ":" in line:
             label, _, value = line.partition(":")
             label, value = label.strip(), value.strip()
-            # A line starting with ":" produces an empty label and rendered
-            # as a dangling "‌: Figma, ..." on the PDF — treat as unlabeled.
             if not value:
                 label, value = "", label
             parsed.append({"label": label, "value": value})
@@ -168,16 +140,11 @@ def _parse_skills(lines: list[str]) -> list[dict]:
 
 
 def _parse_education_blocks(lines: list[str]) -> list[dict]:
-    """Parse education lines into degree/school/year blocks."""
     blocks = []
-    i = 0
-    while i < len(lines):
-        line = _strip_empty_parens(lines[i].strip())
+    for raw in lines:
+        line = _strip_empty_parens(raw.strip())
         if not line:
-            i += 1
             continue
-
-        # Strict pipe format first: "Degree | School | Year"
         if "|" in line:
             parts = [p.strip() for p in line.split("|")]
             blocks.append({
@@ -185,66 +152,95 @@ def _parse_education_blocks(lines: list[str]) -> list[dict]:
                 "school": parts[1] if len(parts) > 1 else "",
                 "year": parts[2] if len(parts) > 2 else "",
             })
-            i += 1
             continue
-
-        # Try to extract year
-        year_match = re.search(r'\((\d{4}[\-–]\d{4}|\d{4})\)', line)
+        year_match = re.search(r"\((\d{4}[\-–]\d{4}|\d{4})\)", line)
         year = year_match.group(1) if year_match else ""
-        clean = re.sub(r'\s*\(\d{4}[\-–]?\d{0,4}\)\s*$', '', line).strip()
-
-        # Split on — to get degree vs school
-        parts = re.split(r'\s*[—–-]{1,2}\s*', clean, maxsplit=1)
+        clean = re.sub(r"\s*\(\d{4}[\-–]?\d{0,4}\)\s*$", "", line).strip()
+        parts = re.split(r"\s*[—–-]{1,2}\s*", clean, maxsplit=1)
         degree = parts[0].strip()
         school = parts[1].strip() if len(parts) > 1 else ""
-
-        # Free-form AI output sometimes duplicates the degree into the
-        # school half ("M. UI/UX Design — UI/UX Design") — drop the echo
-        # when the "school" is really just (part of) the degree again.
         if school and school.lower() in degree.lower():
             school = ""
-
         blocks.append({"degree": degree, "school": school, "year": year})
-        i += 1
+    return blocks
 
+
+def _parse_project_blocks(lines: list[str]) -> list[dict]:
+    blocks: list[dict] = []
+    current: Optional[dict] = None
+    for line in lines:
+        line = _strip_empty_parens(line.strip())
+        if not line:
+            continue
+        if "|" in line and not line.startswith(("-", "•", "▸", "*")):
+            if current:
+                blocks.append(current)
+            parts = [p.strip() for p in line.split("|")]
+            current = {
+                "name": parts[0] if parts else "",
+                "tech": parts[1] if len(parts) > 1 else "",
+                "meta": parts[2] if len(parts) > 2 else "",
+                "bullets": [],
+            }
+        elif line.startswith(("•", "-", "▸", "*")):
+            bullet = re.sub(r"^[•\-▸\*]\s*", "", line).strip()
+            if bullet:
+                if current is None:
+                    current = {"name": "", "tech": "", "meta": "", "bullets": []}
+                current["bullets"].append(bullet)
+        else:
+            if current:
+                blocks.append(current)
+            current = {"name": line, "tech": "", "meta": "", "bullets": []}
+    if current:
+        blocks.append(current)
     return blocks
 
 
 def parse_resume_sections(resume_text: str) -> dict:
-    """
-    Parse AI optimizer output (plain text with section headers) into
-    a structured dict for the HTML template.
-    """
     section_headers = {
         "SUMMARY": "summary",
         "PROFESSIONAL SUMMARY": "summary",
+        "PROFILE": "summary",
         "PROFESSIONAL EXPERIENCE": "experience",
         "EXPERIENCE": "experience",
         "WORK EXPERIENCE": "experience",
+        "PROJECTS": "projects",
+        "KEY PROJECTS": "projects",
+        "SELECTED PROJECTS": "projects",
         "SKILLS": "skills",
+        "TECHNICAL SKILLS": "skills",
+        "CORE SKILLS": "skills",
         "EDUCATION": "education",
+        "CERTIFICATIONS": "certifications",
+        "CERTIFICATES": "certifications",
+        "ACHIEVEMENTS": "certifications",
     }
-
     result = {
         "summary": "",
         "experience_lines": [],
+        "projects_lines": [],
         "skills_lines": [],
         "education_lines": [],
+        "certifications_lines": [],
     }
-
     current_section = None
     current_lines: list[str] = []
 
     def flush():
         nonlocal current_lines
         if current_section == "summary" or (current_section is None and not result["summary"]):
-            result["summary"] = " ".join(l for l in current_lines if l.strip())
+            result["summary"] = " ".join(l.strip() for l in current_lines if l.strip())
         elif current_section == "experience":
             result["experience_lines"] = [l for l in current_lines if l.strip()]
+        elif current_section == "projects":
+            result["projects_lines"] = [l for l in current_lines if l.strip()]
         elif current_section == "skills":
             result["skills_lines"] = [l for l in current_lines if l.strip()]
         elif current_section == "education":
             result["education_lines"] = [l for l in current_lines if l.strip()]
+        elif current_section == "certifications":
+            result["certifications_lines"] = [l for l in current_lines if l.strip()]
         current_lines = []
 
     for line in resume_text.split("\n"):
@@ -255,33 +251,27 @@ def parse_resume_sections(resume_text: str) -> dict:
             current_section = matched
         else:
             current_lines.append(line)
-
     flush()
 
-    # Build structured data
     exp_blocks = _parse_experience_blocks(result["experience_lines"])
+    proj_blocks = _parse_project_blocks(result["projects_lines"])
     skills_parsed = _parse_skills(result["skills_lines"])
     edu_blocks = _parse_education_blocks(result["education_lines"])
 
     return {
         "summary": result["summary"],
-        # Structured (preferred)
         "experience_blocks": exp_blocks if exp_blocks else None,
+        "project_blocks": proj_blocks if proj_blocks else None,
         "skills_parsed": skills_parsed if skills_parsed else None,
         "education_blocks": edu_blocks if edu_blocks else None,
-        # Raw fallback if parsing fails
+        "certifications_lines": result["certifications_lines"] or None,
         "experience_raw": "\n".join(result["experience_lines"]) if not exp_blocks else None,
         "skills_raw": "\n".join(result["skills_lines"]) if not skills_parsed else None,
         "education_raw": "\n".join(result["education_lines"]) if not edu_blocks else None,
     }
 
 
-# ── HTML Rendering ────────────────────────────────────────────────────────────
-
 def _short_link(url: str) -> str:
-    """'https://www.linkedin.com/in/jdoe/' -> 'linkedin.com/in/jdoe' — the
-    printed resume shows a readable label, not a raw URL; the link itself
-    (href, where the template uses one) still carries the full address."""
     text = (url or "").strip()
     if not text:
         return ""
@@ -290,6 +280,7 @@ def _short_link(url: str) -> str:
     return text.rstrip("/")
 
 
+# ── HTML Preview (used by onboarding template picker) ─────────────────────────
 def render_resume_html(
     user_name: str,
     user_email: str,
@@ -303,12 +294,9 @@ def render_resume_html(
     portfolio_url: str = "",
     github_url: str = "",
 ) -> str:
-    """Render resume text into a beautiful HTML page using a Jinja2 template."""
     env = Environment(loader=FileSystemLoader(str(TEMPLATES_DIR)))
     template = env.get_template(f"resume_{template_name}.html")
-
     sections = parse_resume_sections(resume_text)
-
     return template.render(
         user_name=user_name,
         user_email=user_email,
@@ -327,145 +315,312 @@ def render_resume_html(
     )
 
 
-# ── PDF Rendering ─────────────────────────────────────────────────────────────
+# ── Pure-Python PDF Rendering (fpdf2) ─────────────────────────────────────────
+def render_resume_pdf_bytes(
+    user_name: str,
+    user_email: str,
+    job_title: str,
+    company: str,
+    resume_text: str,
+    template_name: str = "professional",
+    target_role: str = "",
+    user_location: str = "",
+    linkedin_url: str = "",
+    portfolio_url: str = "",
+    github_url: str = "",
+) -> bytes:
+    """Render structured resume text into a clean A4 PDF using fpdf2."""
+    style = template_name if template_name in {"professional", "modern", "classic", "minimal"} else "professional"
+    sections = parse_resume_sections(resume_text)
 
-async def html_to_pdf(html_content: str, output_path: str) -> int:
-    """
-    Render HTML to PDF using Playwright headless Chromium.
-    Returns file size in bytes.
-    """
-    TMP_DIR.mkdir(exist_ok=True)
+    is_serif = style in {"professional", "classic"}
+    font_family = "Times" if is_serif else "Helvetica"
+    accent_rgb = {
+        "professional": (17, 17, 17),
+        "classic": (17, 17, 17),
+        "modern": (48, 43, 99),
+        "minimal": (245, 158, 11),
+    }[style]
+    body_rgb = (26, 26, 46) if style == "modern" else (15, 47, 58) if style == "minimal" else (25, 25, 25)
+    muted_rgb = (100, 116, 139) if style == "minimal" else (85, 85, 85)
 
-    # Normally Playwright uses its own downloaded Chromium (installed at
-    # build time — see render.yaml). CHROMIUM_EXECUTABLE_PATH overrides it
-    # for hosts where a system Chromium already exists.
-    executable_path = os.environ.get("CHROMIUM_EXECUTABLE_PATH") or None
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=15.0)
+    margin_x = 16.0
+    pdf.set_margins(margin_x, 15.0, margin_x)
+    pdf.add_page()
+    content_w = pdf.w - 2 * margin_x
 
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(args=["--no-sandbox"], executable_path=executable_path)
-        page = await browser.new_page()
+    contact_items = [
+        _pdf_safe(x)
+        for x in [
+            user_email,
+            user_location,
+            _short_link(linkedin_url),
+            _short_link(portfolio_url),
+            _short_link(github_url),
+        ]
+        if x
+    ]
+    safe_name = _pdf_safe(user_name or "Applicant")
+    safe_role = _pdf_safe(target_role or job_title or "")
 
-        await page.set_content(html_content, wait_until="domcontentloaded")
-        # Short wait for fonts/CSS to apply
-        await page.wait_for_timeout(500)
+    # ── Header variants ──────────────────────────────────────
+    if style == "modern":
+        contact_line = "  |  ".join(contact_items)
+        # Estimate wrapped contact height so the banner never clips multi-line contact details
+        pdf.set_font(font_family, "", 9.0)
+        contact_lines = max(1, len(pdf.multi_cell(content_w, 4.8, contact_line, dry_run=True, output="LINES"))) if contact_line else 0
+        banner_h = 20.0 + (6.0 if safe_role else 0.0) + (contact_lines * 4.8 + 3.0 if contact_lines else 0.0)
+        pdf.set_fill_color(30, 27, 75)
+        pdf.rect(0, 0, pdf.w, banner_h, style="F")
+        pdf.set_xy(margin_x, 8.0)
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font(font_family, "B", 20)
+        pdf.multi_cell(content_w, 8.2, safe_name)
+        if safe_role:
+            pdf.set_font(font_family, "", 10)
+            pdf.set_text_color(215, 215, 240)
+            pdf.cell(content_w, 5.5, safe_role.upper(), new_x="LMARGIN", new_y="NEXT")
+        if contact_line:
+            pdf.set_font(font_family, "", 9.0)
+            pdf.set_text_color(220, 220, 235)
+            pdf.multi_cell(content_w, 4.8, contact_line)
+        pdf.set_y(banner_h + 6.5)
 
-        await page.pdf(
-            path=output_path,
-            format="A4",
-            print_background=True,
-            margin={"top": "0mm", "bottom": "10mm", "left": "0mm", "right": "0mm"},
-        )
-        await browser.close()
+    elif style == "classic":
+        pdf.set_text_color(*body_rgb)
+        pdf.set_font(font_family, "B", 19)
+        pdf.multi_cell(content_w, 8.2, safe_name, align="C")
+        if safe_role:
+            pdf.set_font(font_family, "I", 10.5)
+            pdf.set_text_color(*muted_rgb)
+            pdf.cell(content_w, 5.5, safe_role, align="C", new_x="LMARGIN", new_y="NEXT")
+        if contact_items:
+            pdf.set_font(font_family, "", 9.0)
+            pdf.set_text_color(*muted_rgb)
+            pdf.multi_cell(content_w, 4.8, "  |  ".join(contact_items), align="C")
+        y_line = pdf.get_y() + 2.5
+        pdf.set_draw_color(17, 17, 17)
+        pdf.set_line_width(0.6)
+        pdf.line(margin_x, y_line, pdf.w - margin_x, y_line)
+        pdf.set_y(y_line + 5.0)
 
-    size = os.path.getsize(output_path)
-    logger.info(f"   PDF rendered: {output_path} ({size:,} bytes)")
-    return size
+    elif style == "minimal":
+        top_y = pdf.get_y()
+        pdf.set_xy(margin_x + 4.5, top_y)
+        pdf.set_text_color(*body_rgb)
+        pdf.set_font(font_family, "B", 18.5)
+        pdf.multi_cell(content_w - 4.5, 8.0, safe_name)
+        if safe_role:
+            pdf.set_x(margin_x + 4.5)
+            pdf.set_font(font_family, "B", 10.0)
+            pdf.set_text_color(180, 83, 9)
+            pdf.cell(content_w - 4.5, 5.5, safe_role, new_x="LMARGIN", new_y="NEXT")
+        if contact_items:
+            pdf.set_x(margin_x + 4.5)
+            pdf.set_font(font_family, "", 9.0)
+            pdf.set_text_color(*muted_rgb)
+            pdf.multi_cell(content_w - 4.5, 4.8, "  |  ".join(contact_items))
+        end_y = pdf.get_y()
+        pdf.set_fill_color(*accent_rgb)
+        pdf.rect(margin_x, top_y, 1.4, max(13.0, end_y - top_y), style="F")
+        pdf.set_y(end_y + 5.0)
+
+    else:  # professional (Jake's Resume layout — wrapping-safe columns)
+        top_y = pdf.get_y()
+        left_w = content_w * 0.56
+        gap_w = content_w * 0.03
+        right_w = content_w - left_w - gap_w
+        pdf.set_text_color(*body_rgb)
+        pdf.set_font(font_family, "B", 18.5)
+        pdf.multi_cell(left_w, 8.0, safe_name)
+        if safe_role:
+            pdf.set_font(font_family, "I", 10.2)
+            pdf.set_text_color(*muted_rgb)
+            pdf.multi_cell(left_w, 5.2, safe_role)
+        left_end = pdf.get_y()
+
+        pdf.set_xy(margin_x + left_w + gap_w, top_y + 0.5)
+        pdf.set_font(font_family, "", 9.0)
+        pdf.set_text_color(*muted_rgb)
+        if contact_items:
+            pdf.multi_cell(right_w, 4.5, "\n".join(contact_items), align="R")
+        right_end = pdf.get_y()
+        pdf.set_y(max(left_end, right_end) + 4.5)
+
+    def _section_heading(title: str) -> None:
+        pdf.ln(3.0)
+        pdf.set_font(font_family, "B", 10.5 if is_serif else 9.8)
+        pdf.set_text_color(*accent_rgb)
+        pdf.cell(content_w, 5.5, _pdf_safe(title.upper()), new_x="LMARGIN", new_y="NEXT")
+        if style != "minimal":
+            y = pdf.get_y() + 0.4
+            pdf.set_draw_color(*accent_rgb)
+            pdf.set_line_width(0.35 if style == "professional" else 0.5)
+            pdf.line(margin_x, y, pdf.w - margin_x, y)
+            pdf.ln(2.5)
+        else:
+            pdf.ln(1.5)
+
+    def _title_with_right_meta(title_txt: str, meta_txt: str, bold_size: float = 10.2) -> None:
+        pdf.set_font(font_family, "B", bold_size)
+        pdf.set_text_color(*body_rgb)
+        if not meta_txt:
+            pdf.multi_cell(content_w, 5.2, title_txt)
+            return
+        meta_w = min(50.0, pdf.get_string_width(meta_txt) + 5.0)
+        left_col_w = content_w - meta_w
+        y_start = pdf.get_y()
+        pdf.multi_cell(left_col_w, 5.2, title_txt)
+        y_after_left = pdf.get_y()
+        pdf.set_xy(margin_x + left_col_w, y_start)
+        pdf.set_font(font_family, "I" if is_serif else "", 9.2)
+        pdf.set_text_color(*muted_rgb)
+        pdf.cell(meta_w, 5.2, meta_txt, align="R")
+        pdf.set_y(max(y_after_left, y_start + 5.2))
+
+    # ── Summary ──────────────────────────────────────────────
+    if (sections.get("summary") or "").strip():
+        _section_heading("Professional Summary" if style != "minimal" else "Summary")
+        pdf.set_font(font_family, "", 10.0)
+        pdf.set_text_color(*body_rgb)
+        pdf.multi_cell(content_w, 5.1, _pdf_safe(sections["summary"].strip()))
+        pdf.ln(2.0)
+
+    # ── Experience ───────────────────────────────────────────
+    exp_blocks = sections.get("experience_blocks")
+    if exp_blocks:
+        _section_heading("Professional Experience" if style != "minimal" else "Experience")
+        for block in exp_blocks:
+            title_txt = _pdf_safe(block.get("title", ""))
+            dates_txt = _pdf_safe(block.get("dates", ""))
+            company_txt = _pdf_safe(block.get("company", ""))
+
+            _title_with_right_meta(title_txt, dates_txt, bold_size=10.4)
+
+            if company_txt:
+                pdf.set_font(font_family, "I" if is_serif else "", 9.6)
+                pdf.set_text_color(*(accent_rgb if style == "modern" else muted_rgb))
+                pdf.multi_cell(content_w, 4.8, company_txt)
+
+            pdf.ln(0.6)
+            pdf.set_font(font_family, "", 9.8)
+            pdf.set_text_color(*body_rgb)
+            for bullet in block.get("bullets") or []:
+                pdf.set_x(margin_x + 3.5)
+                pdf.multi_cell(content_w - 3.5, 4.9, f"- {_pdf_safe(bullet)}")
+                pdf.ln(0.5)
+            pdf.ln(2.2)
+    elif (sections.get("experience_raw") or "").strip():
+        _section_heading("Experience")
+        pdf.set_font(font_family, "", 9.8)
+        pdf.set_text_color(*body_rgb)
+        pdf.multi_cell(content_w, 5.0, _pdf_safe(sections["experience_raw"]))
+        pdf.ln(2.2)
+
+    # ── Projects ─────────────────────────────────────────────
+    proj_blocks = sections.get("project_blocks")
+    if proj_blocks:
+        _section_heading("Projects")
+        for proj in proj_blocks:
+            name_txt = _pdf_safe(proj.get("name", ""))
+            tech_txt = _pdf_safe(proj.get("tech", ""))
+            meta_txt = _pdf_safe(proj.get("meta", ""))
+            if name_txt:
+                _title_with_right_meta(name_txt, meta_txt, bold_size=10.2)
+            if tech_txt:
+                pdf.set_font(font_family, "I" if is_serif else "", 9.4)
+                pdf.set_text_color(*(accent_rgb if style == "modern" else muted_rgb))
+                pdf.multi_cell(content_w, 4.6, tech_txt)
+            pdf.set_font(font_family, "", 9.8)
+            pdf.set_text_color(*body_rgb)
+            for bullet in proj.get("bullets") or []:
+                pdf.set_x(margin_x + 3.5)
+                pdf.multi_cell(content_w - 3.5, 4.9, f"- {_pdf_safe(bullet)}")
+                pdf.ln(0.5)
+            pdf.ln(2.0)
+
+    # ── Skills ───────────────────────────────────────────────
+    skills_parsed = sections.get("skills_parsed")
+    if skills_parsed:
+        _section_heading("Skills")
+        for row in skills_parsed:
+            label = _pdf_safe(row.get("label", ""))
+            value = _pdf_safe(row.get("value", ""))
+            pdf.set_text_color(*body_rgb)
+            if label:
+                pdf.set_font(font_family, "B", 9.8)
+                pdf.write(5.0, f"{label}: ")
+                pdf.set_font(font_family, "", 9.8)
+                pdf.write(5.0, value)
+                pdf.ln(5.5)
+            else:
+                pdf.set_font(font_family, "", 9.8)
+                pdf.multi_cell(content_w, 5.0, value)
+                pdf.ln(0.8)
+        pdf.ln(1.8)
+    elif (sections.get("skills_raw") or "").strip():
+        _section_heading("Skills")
+        pdf.set_font(font_family, "", 9.8)
+        pdf.set_text_color(*body_rgb)
+        pdf.multi_cell(content_w, 5.0, _pdf_safe(sections["skills_raw"]))
+        pdf.ln(2.0)
+
+    # ── Education ────────────────────────────────────────────
+    edu_blocks = sections.get("education_blocks")
+    if edu_blocks:
+        _section_heading("Education")
+        for edu in edu_blocks:
+            degree = _pdf_safe(edu.get("degree", ""))
+            school = _pdf_safe(edu.get("school", ""))
+            year = _pdf_safe(edu.get("year", ""))
+
+            _title_with_right_meta(degree, year, bold_size=10.2)
+
+            if school:
+                pdf.set_font(font_family, "I" if is_serif else "", 9.6)
+                pdf.set_text_color(*muted_rgb)
+                pdf.multi_cell(content_w, 4.8, school)
+            pdf.ln(1.8)
+    elif (sections.get("education_raw") or "").strip():
+        _section_heading("Education")
+        pdf.set_font(font_family, "", 9.8)
+        pdf.set_text_color(*body_rgb)
+        pdf.multi_cell(content_w, 5.0, _pdf_safe(sections["education_raw"]))
+        pdf.ln(1.8)
+
+    # ── Certifications ───────────────────────────────────────
+    cert_lines = sections.get("certifications_lines")
+    if cert_lines:
+        _section_heading("Certifications")
+        pdf.set_font(font_family, "", 9.8)
+        pdf.set_text_color(*body_rgb)
+        for cert in cert_lines:
+            cleaned = re.sub(r"^[•\-▸\*]\s*", "", cert.strip())
+            if cleaned:
+                pdf.set_x(margin_x + 3.0)
+                pdf.multi_cell(content_w - 3.0, 4.9, f"- {_pdf_safe(cleaned)}")
+                pdf.ln(0.4)
+
+    return bytes(pdf.output())
 
 
-# WeasyPrint expresses page size/margins in CSS @page, where Chromium takes
-# them as page.pdf() arguments — this mirrors those exact values so the two
-# engines produce the same geometry. Injected at render time so the
-# templates themselves stay engine-neutral.
-_WEASYPRINT_PAGE_CSS = "<style>@page { size: A4; margin: 0 0 10mm 0; }</style>"
-
-
-async def html_to_pdf_weasyprint(html_content: str, output_path: str) -> int:
-    """
-    Render HTML to PDF using WeasyPrint (TICKET-027 alternative engine —
-    pure Python, no Chromium process, ~10x lighter on RAM). Import is lazy
-    so a deploy image without pango/cairo still boots fine on the default
-    chromium engine. Sync + CPU-bound, so it runs in a worker thread to
-    keep the event loop free.
-    """
-    TMP_DIR.mkdir(exist_ok=True)
-    from weasyprint import HTML  # lazy: needs system libs (pango/cairo)
-
-    if "</head>" in html_content:
-        html_content = html_content.replace("</head>", _WEASYPRINT_PAGE_CSS + "</head>", 1)
-    else:
-        html_content = _WEASYPRINT_PAGE_CSS + html_content
-
-    def _render() -> None:
-        HTML(string=html_content).write_pdf(output_path)
-
-    await asyncio.to_thread(_render)
-    size = os.path.getsize(output_path)
-    logger.info(f"   PDF rendered (weasyprint): {output_path} ({size:,} bytes)")
-    return size
-
-
-async def render_pdf(html_content: str, output_path: str) -> int:
-    """
-    Engine dispatch for PDF rendering (PDF_ENGINE setting). weasyprint
-    failures — missing system libs on this host, a render bug on this
-    document — fall back to chromium for that PDF instead of failing the
-    generation; the warning log is the signal to investigate.
-    """
-    if settings.pdf_engine.lower() == "weasyprint":
-        try:
-            return await html_to_pdf_weasyprint(html_content, output_path)
-        except Exception as weasy_err:
-            logger.warning(f"⚠️  weasyprint render failed ({type(weasy_err).__name__}: {weasy_err}) — falling back to chromium for this PDF")
-            try:
-                return await html_to_pdf(html_content, output_path)
-            except Exception as chromium_err:
-                # Both engines failed — the weasyprint error is usually the
-                # actually-informative one (a real render bug), while
-                # chromium's is almost always the SAME generic "missing
-                # system libs" message every time on this host (its libs
-                # were deliberately not baked into the build). Surfacing
-                # only chromium's message in pdf_error_message would hide
-                # the real cause behind a already-known, unhelpful one.
-                raise RuntimeError(
-                    f"weasyprint: {type(weasy_err).__name__}: {weasy_err} | "
-                    f"chromium fallback also failed: {type(chromium_err).__name__}: {chromium_err}"
-                ) from chromium_err
-    return await html_to_pdf(html_content, output_path)
-
-
-# ── Supabase Storage Upload ───────────────────────────────────────────────────
-
-def upload_to_supabase_storage(pdf_path: str, storage_path: str) -> Optional[str]:
-    """
-    Upload PDF to Supabase Storage (bucket: 'resumes').
-    Returns the public URL or None on failure.
-    """
-    supabase = get_supabase()
-    bucket = "resumes"
-
-    # Ensure bucket exists (silently ignore if already there)
+# ── Storage Upload (Neon stored_files) ────────────────────────────────────────
+def upload_pdf_bytes(pdf_bytes: bytes, storage_path: str) -> Optional[str]:
+    """Store generated PDF bytes in Neon `stored_files` and return its public URL."""
     try:
-        supabase.storage.create_bucket(bucket, options={"public": True})
-        logger.info(f"   Created storage bucket: {bucket}")
-    except Exception:
-        pass
-
-    with open(pdf_path, "rb") as f:
-        pdf_bytes = f.read()
-
-    try:
-        supabase.storage.from_(bucket).upload(
-            path=storage_path,
-            file=pdf_bytes,
-            file_options={"content-type": "application/pdf", "upsert": "true"},
-        )
-        url = supabase.storage.from_(bucket).get_public_url(storage_path)
-        logger.info(f"   Uploaded to storage: {storage_path}")
+        save_stored_file("resumes", storage_path, pdf_bytes, "application/pdf")
+        url = f"{settings.resolved_backend_url}/api/files/resumes/{storage_path}"
+        logger.info(f"   Stored PDF in Neon: {storage_path} ({len(pdf_bytes):,} bytes)")
         return url
     except Exception as e:
-        logger.error(f"   ❌ Storage upload failed: {e}")
+        logger.error(f"   ❌ Neon PDF storage failed: {e}")
         return None
 
 
-# ── Main Pipeline Function ────────────────────────────────────────────────────
-
+# ── Main Pipeline Functions ───────────────────────────────────────────────────
 def _resume_is_effectively_empty(sections: dict) -> bool:
-    """
-    TICKET-009 quality check: if the AI returned essentially nothing (every
-    section blank — summary, experience, skills, education), rendering a
-    PDF just produces a broken/blank resume. Catch it before wasting a
-    Chromium render, and surface it as a failure the user can retry.
-    """
     return not any([
         (sections.get("summary") or "").strip(),
         sections.get("experience_blocks") or (sections.get("experience_raw") or "").strip(),
@@ -474,9 +629,9 @@ def _resume_is_effectively_empty(sections: dict) -> bool:
     ])
 
 
-def _mark_pdf_failed(supabase, user_job_id: str, error_message: str) -> None:
+def _mark_pdf_failed(db, user_job_id: str, error_message: str) -> None:
     try:
-        supabase.table("user_jobs").update({
+        db.table("user_jobs").update({
             "status": "pdf_failed",
             "pdf_error_message": error_message[:500],
         }).eq("id", user_job_id).execute()
@@ -487,21 +642,12 @@ def _mark_pdf_failed(supabase, user_job_id: str, error_message: str) -> None:
 async def generate_pdf_for_match(user_job_id: str) -> Optional[str]:
     """
     Full flow for one matched job:
-      fetch data → render HTML → PDF → upload → update DB.
-    Returns public PDF URL or None.
-
-    Every failure mode (empty AI output, Chromium crash/timeout, storage
-    upload failure) resolves the match to status='pdf_failed' with a
-    reason in pdf_error_message — never leaves it stuck looking like it's
-    still generating. Not selected for AI treatment at all (no
-    optimized_resume_text yet) is a different, non-error case and leaves
-    the row untouched.
+      fetch data -> render pure-Python PDF -> store in Neon -> update DB.
     """
-    supabase = get_supabase()
+    db = get_db()
 
-    # Fetch match + resume text
     match_resp = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("id, user_id, job_id, optimized_resume_text")
         .eq("id", user_job_id)
         .single()
@@ -513,26 +659,16 @@ async def generate_pdf_for_match(user_job_id: str) -> Optional[str]:
 
     match = match_resp.data
     resume_text = match.get("optimized_resume_text")
-
-    # None = the optimizer never got to this match (not selected for AI
-    # tailoring this cycle — normal, not an error). "" (explicitly empty,
-    # as opposed to missing) means the AI ran but produced nothing — that
-    # IS a failure, distinct from "not attempted", so it must not be
-    # silently swallowed by the same early-return.
     if resume_text is None:
-        logger.warning(f"   ⚠️  No resume text for match {user_job_id} — not yet selected for AI tailoring, not a failure")
+        logger.warning(f"   ⚠️  No resume text for match {user_job_id} — not yet selected for AI tailoring")
         return None
     if not resume_text.strip():
-        _mark_pdf_failed(supabase, user_job_id, "AI-generated resume text was empty — nothing to render.")
+        _mark_pdf_failed(db, user_job_id, "AI-generated resume text was empty — nothing to render.")
         return None
 
-    # Fetch user
-    # linkedin_url/portfolio_url/github_url are older columns than this
-    # select statement — degrade to a plain select without them rather
-    # than let a naming drift break PDF generation entirely.
     try:
         user_resp = (
-            supabase.table("users")
+            db.table("users")
             .select("name, email, preferred_locations, resume_template, linkedin_url, portfolio_url, github_url")
             .eq("id", match["user_id"])
             .single()
@@ -540,7 +676,7 @@ async def generate_pdf_for_match(user_job_id: str) -> Optional[str]:
         )
     except Exception:
         user_resp = (
-            supabase.table("users")
+            db.table("users")
             .select("name, email, preferred_locations, resume_template")
             .eq("id", match["user_id"])
             .single()
@@ -550,37 +686,30 @@ async def generate_pdf_for_match(user_job_id: str) -> Optional[str]:
     locations = user.get("preferred_locations") or []
     user_location = locations[0] if locations else ""
 
-    # User-chosen resume design (modern | classic | minimal). Guard against
-    # bad/legacy values — a missing template must not kill PDF generation.
     template_name = user.get("resume_template") or "professional"
-    if not (TEMPLATES_DIR / f"resume_{template_name}.html").exists():
-        template_name = "modern"
+    if template_name not in {"professional", "modern", "classic", "minimal"}:
+        template_name = "professional"
 
-    # Fetch job
     job_resp = (
-        supabase.table("jobs")
+        db.table("jobs")
         .select("title, company")
         .eq("id", match["job_id"])
         .single()
         .execute()
     )
     job = job_resp.data or {}
-
     logger.info(f"   📄 Generating PDF: {job.get('title')} @ {job.get('company')}")
 
     short_id = user_job_id[:8]
     pdf_filename = f"resume_{short_id}.pdf"
-    pdf_local_path = str(TMP_DIR / pdf_filename)
 
     try:
-        # Non-empty text can still parse down to nothing usable (e.g. junk
-        # section headers with no real content) — catch that too, not just
-        # the literal-empty-string case handled above.
         sections = parse_resume_sections(resume_text)
         if _resume_is_effectively_empty(sections):
             raise ValueError("AI-generated resume text had no usable content.")
 
-        html = render_resume_html(
+        pdf_bytes = await asyncio.to_thread(
+            render_resume_pdf_bytes,
             user_name=user.get("name", "Applicant"),
             user_email=user.get("email", ""),
             job_title=job.get("title", ""),
@@ -593,56 +722,32 @@ async def generate_pdf_for_match(user_job_id: str) -> Optional[str]:
             github_url=user.get("github_url") or "",
         )
 
-        async with _pdf_lock:
-            await asyncio.wait_for(render_pdf(html, pdf_local_path), timeout=PDF_GENERATION_TIMEOUT_SECONDS)
-
         today = date.today().isoformat()
         storage_path = f"{match['user_id']}/{today}/{pdf_filename}"
-        pdf_url = upload_to_supabase_storage(pdf_local_path, storage_path)
+        pdf_url = upload_pdf_bytes(pdf_bytes, storage_path)
         if not pdf_url:
-            raise RuntimeError("PDF rendered but the upload to storage failed.")
+            raise RuntimeError("PDF rendered but saving to storage failed.")
 
-        supabase.table("user_jobs").update({
+        db.table("user_jobs").update({
             "status": "pdf_ready",
             "pdf_url": pdf_url,
             "pdf_error_message": None,
         }).eq("id", user_job_id).execute()
         return pdf_url
 
-    except asyncio.TimeoutError:
-        error_message = f"Timed out after {PDF_GENERATION_TIMEOUT_SECONDS}s rendering the PDF."
-        logger.error(f"   ❌ {error_message} (match {user_job_id})")
-        _mark_pdf_failed(supabase, user_job_id, error_message)
-        return None
     except Exception as e:
         logger.error(f"   ❌ PDF generation failed for match {user_job_id}: {e}")
-        _mark_pdf_failed(supabase, user_job_id, str(e))
+        _mark_pdf_failed(db, user_job_id, str(e))
         return None
-    finally:
-        try:
-            os.remove(pdf_local_path)
-        except FileNotFoundError:
-            pass
-        except Exception:
-            pass
 
 
 async def run_pdf_generator_for_user(user_id: str) -> int:
-    """
-    Generate PDFs for all resume_ready matches for a user today.
-    Called by the daily pipeline.
-    Returns count of PDFs successfully generated.
-    """
-    supabase = get_supabase()
+    """Generate PDFs for all resume_ready matches for a user today."""
+    db = get_db()
     today = date.today().isoformat()
 
-    # Select by WORK REMAINING (has resume text, no PDF yet), not by
-    # status — the digest email flips matches to 'emailed', which used to
-    # lock them out of PDF generation the same way it locked them out of
-    # the optimizer. 'pdf_failed' is excluded: those retry only through
-    # the user-facing Retry button (see api/routes/users.py retry-pdf).
     matches_resp = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("id, job_id")
         .eq("user_id", user_id)
         .eq("digest_date", today)
@@ -652,7 +757,6 @@ async def run_pdf_generator_for_user(user_id: str) -> int:
         .execute()
     )
     matches = matches_resp.data or []
-
     if not matches:
         logger.info(f"   No matches awaiting PDF generation for user {user_id}")
         return 0
@@ -660,71 +764,41 @@ async def run_pdf_generator_for_user(user_id: str) -> int:
     logger.info(f"   Processing {len(matches)} resume(s) for PDF...")
     generated = 0
     for match in matches:
-        # generate_pdf_for_match handles its own failures internally (always
-        # resolves the row to pdf_ready/pdf_failed) — this try/except is
-        # just defense in depth, not the primary error path.
         try:
             url = await generate_pdf_for_match(match["id"])
             if url:
                 logger.info(f"   ✅ PDF ready: {url[:70]}...")
                 generated += 1
             else:
-                logger.warning(f"   ⚠️  PDF not generated for {match['id']} — check pdf_error_message on the row")
+                logger.warning(f"   ⚠️  PDF not generated for {match['id']}")
         except Exception as e:
             logger.error(f"   ❌ Unexpected error generating PDF for match {match['id']}: {e}")
-
     return generated
 
 
-# ── Standalone test ───────────────────────────────────────────────────────────
-
-if __name__ == "__main__":
-    from dotenv import load_dotenv
-    load_dotenv()
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
-
-    # Test with a real user_job_id from your Supabase user_jobs table
-    # Get it from: SELECT id FROM user_jobs WHERE status = 'resume_ready' LIMIT 1;
-    supabase = get_supabase()
-    today = date.today().isoformat()
-
-    matches = (
-        supabase.table("user_jobs")
-        .select("id, job_id")
-        .eq("digest_date", today)
-        .eq("status", "resume_ready")
-        .limit(1)
-        .execute()
-    ).data
-
-    if not matches:
-        print("❌ No resume_ready matches found for today.")
-        print("   Run the pipeline first: python3 pipeline.py --test")
-    else:
-        match_id = matches[0]["id"]
-        print(f"Testing PDF generation for match: {match_id}")
-        url = asyncio.run(generate_pdf_for_match(match_id))
-        print(f"\n✅ PDF URL: {url}" if url else "\n⚠️  No URL returned (check logs)")
 async def generate_plain_pdf(user_id: str) -> Optional[str]:
     """Generates a PDF for the user's base, untailored resume."""
-    supabase = get_supabase()
-    user_resp = supabase.table("users").select("name, email, preferred_locations, resume_template, linkedin_url, portfolio_url, github_url, resume_text").eq("id", user_id).single().execute()
+    db = get_db()
+    user_resp = (
+        db.table("users")
+        .select("name, email, preferred_locations, resume_template, linkedin_url, portfolio_url, github_url, resume_text")
+        .eq("id", user_id)
+        .single()
+        .execute()
+    )
     user = user_resp.data or {}
     resume_text = user.get("resume_text")
-    
     if not resume_text:
         return None
 
     locations = user.get("preferred_locations") or []
     user_location = locations[0] if locations else ""
     template_name = user.get("resume_template") or "professional"
-    if not (TEMPLATES_DIR / f"resume_{template_name}.html").exists():
-        template_name = "modern"
+    if template_name not in {"professional", "modern", "classic", "minimal"}:
+        template_name = "professional"
 
-    pdf_filename = "plain_resume.pdf"
-    pdf_local_path = str(TMP_DIR / pdf_filename)
-    
-    html = render_resume_html(
+    pdf_bytes = await asyncio.to_thread(
+        render_resume_pdf_bytes,
         user_name=user.get("name", "Applicant"),
         user_email=user.get("email", ""),
         job_title="",
@@ -737,15 +811,5 @@ async def generate_plain_pdf(user_id: str) -> Optional[str]:
         github_url=user.get("github_url") or "",
     )
 
-    async with _pdf_lock:
-        await asyncio.wait_for(render_pdf(html, pdf_local_path), timeout=PDF_GENERATION_TIMEOUT_SECONDS)
-
-    storage_path = f"{user_id}/plain/{pdf_filename}"
-    pdf_url = upload_to_supabase_storage(pdf_local_path, storage_path)
-    
-    try:
-        os.remove(pdf_local_path)
-    except FileNotFoundError:
-        pass
-
-    return pdf_url
+    storage_path = f"{user_id}/plain/plain_resume.pdf"
+    return upload_pdf_bytes(pdf_bytes, storage_path)

@@ -362,8 +362,8 @@ def get_ai_provider() -> AIProvider:
     """
     global _provider_instance
     if _provider_instance is None:
-        provider = settings.ai_provider.lower()
-        if provider == "gemini":
+        provider = settings.ai_provider.strip().lower()
+        if provider in ("gemini", "waterfall"):
             gemini = GeminiProvider()
             others = _build_fallback_providers()
             groq = [p for p in others if getattr(p, "name", "") == "groq"]

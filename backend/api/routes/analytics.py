@@ -16,7 +16,7 @@ import logging
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
-from database.supabase_client import get_supabase
+from database.neon_client import get_db
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -37,9 +37,9 @@ async def track_event(payload: TrackEventRequest):
     if payload.event not in ALLOWED_EVENTS:
         return {"status": "ignored"}
 
-    supabase = get_supabase()
+    db = get_db()
     try:
-        supabase.table("funnel_events").insert({
+        db.table("funnel_events").insert({
             "event": payload.event,
             "session_id": (payload.session_id or "")[:100] or None,
             "user_id": payload.user_id,

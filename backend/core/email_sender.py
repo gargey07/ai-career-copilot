@@ -34,7 +34,7 @@ from jinja2 import Environment, FileSystemLoader
 from core.config import get_settings
 from core.unsubscribe import generate_unsubscribe_token
 from core.usage_guard import check_budget
-from database.supabase_client import get_supabase
+from database.neon_client import get_db, get_stored_file
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -167,9 +167,9 @@ def _safe_filename(text: str) -> str:
 
 async def _download_resume_attachments(jobs_data: list[dict]) -> list[tuple[str, bytes]]:
     """
-    Best-effort download of tailored-resume PDFs to attach to the digest.
-    Any failure just means that resume ships as a link only — never blocks
-    or delays the email itself.
+    Best-effort fetch of tailored-resume PDFs to attach to the digest.
+    Reads directly from Neon `stored_files` when pdf_url points to
+    `/api/files/resumes/...`, falling back to HTTP for external URLs.
     """
     attachments: list[tuple[str, bytes]] = []
     total = 0
@@ -177,19 +177,28 @@ async def _download_resume_attachments(jobs_data: list[dict]) -> list[tuple[str,
         for job in jobs_data:
             if len(attachments) >= MAX_ATTACHMENTS_PER_EMAIL:
                 break
-            if not job.get("pdf_url"):
+            pdf_url = job.get("pdf_url") or ""
+            if not pdf_url:
                 continue
             try:
-                resp = await client.get(job["pdf_url"])
-                resp.raise_for_status()
-                content = resp.content
+                content: bytes | None = None
+                marker = "/api/files/resumes/"
+                if marker in pdf_url:
+                    storage_path = pdf_url.split(marker, 1)[1].split("?", 1)[0].lstrip("/")
+                    stored = get_stored_file("resumes", storage_path)
+                    if stored:
+                        content = stored[0]
+                if content is None and pdf_url.startswith(("http://", "https://")):
+                    resp = await client.get(pdf_url)
+                    resp.raise_for_status()
+                    content = resp.content
                 if not content or total + len(content) > MAX_TOTAL_ATTACHMENT_BYTES:
                     continue
                 name = _safe_filename(f"Resume - {job.get('title') or 'Role'} - {job.get('company') or ''}") + ".pdf"
                 attachments.append((name, content))
                 total += len(content)
             except Exception as e:
-                logger.warning(f"   Couldn't attach resume PDF ({job.get('pdf_url', '')[:60]}): {e}")
+                logger.warning(f"   Couldn't attach resume PDF ({pdf_url[:60]}): {e}")
     return attachments
 
 
@@ -395,25 +404,25 @@ async def _send_email(
     return None
 
 
-def _insert_email_log(supabase, row: dict) -> None:
+def _insert_email_log(db, row: dict) -> None:
     """Insert into email_logs; `provider` is a newer column, so retry the
     insert without it if the migration hasn't been run yet (same progressive
     pattern used across the codebase). Logging must never break a send."""
     try:
-        supabase.table("email_logs").insert(row).execute()
+        db.table("email_logs").insert(row).execute()
     except Exception:
         slim = {k: v for k, v in row.items() if k != "provider"}
         try:
-            supabase.table("email_logs").insert(slim).execute()
+            db.table("email_logs").insert(slim).execute()
         except Exception:
             pass
 
 
-def _already_sent_today(supabase, user_id: str) -> bool:
+def _already_sent_today(db, user_id: str) -> bool:
     """Idempotency: manual pipeline re-runs must not double-send a digest."""
     try:
         resp = (
-            supabase.table("email_logs")
+            db.table("email_logs")
             .select("id")
             .eq("user_id", user_id)
             .eq("type", "morning_digest")
@@ -435,15 +444,15 @@ async def send_morning_digest(user_id: str) -> bool:
     links for matches that have PDFs; still sends without them. Returns
     True if an email went out.
     """
-    supabase = get_supabase()
+    db = get_db()
     today = date.today().isoformat()
 
     try:
-        user_resp = supabase.table("users").select("name, email, is_subscribed").eq("id", user_id).single().execute()
+        user_resp = db.table("users").select("name, email, is_subscribed").eq("id", user_id).single().execute()
     except Exception:
         # is_subscribed is a newer column — don't let a missing migration
         # break the digest send (defaults to subscribed below).
-        user_resp = supabase.table("users").select("name, email").eq("id", user_id).single().execute()
+        user_resp = db.table("users").select("name, email").eq("id", user_id).single().execute()
     if not user_resp.data or not user_resp.data.get("email"):
         logger.error(f"   ❌ User not found or has no email: {user_id}")
         return False
@@ -456,7 +465,7 @@ async def send_morning_digest(user_id: str) -> bool:
         logger.info(f"   {user['email']} is unsubscribed — skipping digest.")
         return False
 
-    if _already_sent_today(supabase, user_id):
+    if _already_sent_today(db, user_id):
         logger.info(f"   Digest already sent today to {user['email']} — skipping.")
         return False
 
@@ -465,7 +474,7 @@ async def send_morning_digest(user_id: str) -> bool:
     # to MAX_JOBS_PER_USER (10) while the email shows 5, and silently hiding
     # the rest made the two surfaces disagree for no stated reason.
     matches_resp = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("id, match_score, pdf_url, status, jobs(title, company, location, source_url, source, is_remote)")
         .eq("user_id", user_id)
         .eq("digest_date", today)
@@ -485,7 +494,7 @@ async def send_morning_digest(user_id: str) -> bool:
         logger.info(f"   No matches today for {user['email']} — nothing to email.")
         return False
 
-    backend = settings.backend_url.rstrip("/")
+    backend = settings.resolved_backend_url
 
     def _normalized_score(raw) -> float:
         # Stored scores exist in two scales: 0–1 (original matcher) and
@@ -514,7 +523,7 @@ async def send_morning_digest(user_id: str) -> bool:
     # can forward the email straight to a recruiter without clicking out.
     attachments = await _download_resume_attachments(jobs_data)
 
-    frontend = (settings.frontend_url or "https://ai-career-copilot-taupe-five.vercel.app").rstrip("/")
+    frontend = settings.resolved_frontend_url
     from core.access_token import generate_dashboard_token
     dashboard_url = f"{frontend}/dashboard?t={generate_dashboard_token(user_id)}"
     unsubscribe_url = f"{backend}/unsubscribe?token={generate_unsubscribe_token(user_id)}"
@@ -536,15 +545,15 @@ async def send_morning_digest(user_id: str) -> bool:
             return False
         provider, detail = result
 
-        _insert_email_log(supabase, {**log_row, "status": "sent", "provider": provider, "error_message": detail})
+        _insert_email_log(db, {**log_row, "status": "sent", "provider": provider, "error_message": detail})
         match_ids = [m["id"] for m in matches]
-        supabase.table("user_jobs").update({"status": "emailed"}).in_("id", match_ids).execute()
+        db.table("user_jobs").update({"status": "emailed"}).in_("id", match_ids).execute()
         logger.info(f"   ✅ Digest sent to {user['email']} via {provider} ({len(jobs_data)} jobs) — {detail}")
         return True
 
     except Exception as e:
         logger.error(f"   ❌ Email failed for {user['email']}: {e}")
-        _insert_email_log(supabase, {**log_row, "status": "failed", "error_message": str(e)})
+        _insert_email_log(db, {**log_row, "status": "failed", "error_message": str(e)})
         try:
             from core.pipeline_runner import send_admin_alert
             await send_admin_alert(
@@ -565,12 +574,12 @@ async def send_weekly_summary(user_id: str) -> bool:
     """
     from datetime import timedelta
 
-    supabase = get_supabase()
+    db = get_db()
 
     try:
-        user_resp = supabase.table("users").select("name, email, is_subscribed").eq("id", user_id).single().execute()
+        user_resp = db.table("users").select("name, email, is_subscribed").eq("id", user_id).single().execute()
     except Exception:
-        user_resp = supabase.table("users").select("name, email").eq("id", user_id).single().execute()
+        user_resp = db.table("users").select("name, email").eq("id", user_id).single().execute()
     if not user_resp.data or not user_resp.data.get("email"):
         return False
     user = user_resp.data
@@ -582,7 +591,7 @@ async def send_weekly_summary(user_id: str) -> bool:
     # Idempotency: one weekly summary per rolling week.
     try:
         sent_resp = (
-            supabase.table("email_logs")
+            db.table("email_logs")
             .select("id")
             .eq("user_id", user_id)
             .eq("type", "weekly_summary")
@@ -599,7 +608,7 @@ async def send_weekly_summary(user_id: str) -> bool:
 
     # Real counts only, from this week's matches.
     rows_resp = (
-        supabase.table("user_jobs")
+        db.table("user_jobs")
         .select("pdf_url, click_count, status, digest_date")
         .eq("user_id", user_id)
         .gte("digest_date", week_ago)
@@ -616,8 +625,8 @@ async def send_weekly_summary(user_id: str) -> bool:
         return False
 
     from core.access_token import generate_dashboard_token
-    frontend = (settings.frontend_url or "https://ai-career-copilot-taupe-five.vercel.app").rstrip("/")
-    backend = settings.backend_url.rstrip("/")
+    frontend = settings.resolved_frontend_url
+    backend = settings.resolved_backend_url
     dashboard_url = f"{frontend}/dashboard?t={generate_dashboard_token(user_id)}"
     unsubscribe_url = f"{backend}/unsubscribe?token={generate_unsubscribe_token(user_id)}"
 
@@ -639,12 +648,12 @@ async def send_weekly_summary(user_id: str) -> bool:
         if result is None:
             return False
         provider, detail = result
-        _insert_email_log(supabase, {**log_row, "status": "sent", "provider": provider, "error_message": detail})
+        _insert_email_log(db, {**log_row, "status": "sent", "provider": provider, "error_message": detail})
         logger.info(f"   ✅ Weekly summary sent to {user['email']} via {provider} — {detail}")
         return True
     except Exception as e:
         logger.error(f"   ❌ Weekly summary failed for {user['email']}: {e}")
-        _insert_email_log(supabase, {**log_row, "status": "failed", "error_message": str(e)})
+        _insert_email_log(db, {**log_row, "status": "failed", "error_message": str(e)})
         return False
 
 
@@ -653,8 +662,8 @@ if __name__ == "__main__":
     load_dotenv()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
 
-    supabase = get_supabase()
-    user_res = supabase.table("users").select("id").limit(1).execute()
+    db = get_db()
+    user_res = db.table("users").select("id").limit(1).execute()
     if user_res.data:
         asyncio.run(send_morning_digest(user_res.data[0]["id"]))
     else:

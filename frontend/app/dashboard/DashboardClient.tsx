@@ -19,13 +19,16 @@ import {
   Mail,
   MapPin,
   Moon,
+  Pencil,
+  Check,
   type LucideIcon,
 } from "lucide-react";
 import { API_URL } from "@/lib/api";
-import { getStoredProfile, saveStoredProfile } from "@/lib/localProfile";
+import { getStoredProfile, saveStoredProfile, clearStoredProfile } from "@/lib/localProfile";
 import { BrandMark } from "@/components/BrandMark";
 import { AiDisclosure } from "@/components/AiDisclosure";
 import { Card } from "@/components/ui/Card";
+import { GlassIcon } from "@/components/ui/GlassIcon";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { EmptyState } from "@/components/ui/EmptyState";
 
@@ -206,8 +209,8 @@ function StatCard({
       className={`p-5 h-full ${onClick ? "transition-shadow hover:shadow-md" : ""}`}
       style={active ? { borderColor: "var(--primary)", boxShadow: "0 0 0 1px var(--primary)" } : undefined}
     >
-      <div className="flex items-center gap-2 mb-2">
-        <Icon size={18} strokeWidth={1.75} style={{ color: "var(--primary)" }} />
+      <div className="flex items-center gap-2.5 mb-2.5">
+        <GlassIcon icon={Icon} tone="amber" size="sm" />
         <span className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>{label}</span>
       </div>
       <div className="flex items-baseline justify-between gap-2">
@@ -341,7 +344,16 @@ function RetryPdfButton({ userId, token, matchId }: { userId: string; token: str
     setState("retrying");
     try {
       const res = await fetch(`${API_URL}/api/users/${userId}/matches/${matchId}/retry-pdf?t=${encodeURIComponent(token)}`, { credentials: "include", method: "POST" });
-      setState(res.ok ? "started" : "idle");
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data?.status === "done") {
+          window.location.reload();
+          return;
+        }
+        setState("started");
+      } else {
+        setState("idle");
+      }
     } catch {
       setState("idle");
     }
@@ -422,8 +434,18 @@ function GenerateResumeButton({ userId, token, matchId }: { userId: string; toke
     setState("requesting");
     try {
       const res = await fetch(`${API_URL}/api/users/${userId}/matches/${matchId}/generate-resume?t=${encodeURIComponent(token)}`, { credentials: "include", method: "POST" });
-      if (res.status === 429) setState("capped");
-      else setState(res.ok ? "started" : "idle");
+      if (res.status === 429) {
+        setState("capped");
+      } else if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data?.status === "done" || data?.status === "already_generated") {
+          window.location.reload();
+          return;
+        }
+        setState("started");
+      } else {
+        setState("idle");
+      }
     } catch {
       setState("idle");
     }
@@ -1152,13 +1174,15 @@ function FitCheckModal({ userId, token, match, evaluation, onClose, onEvalChange
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md text-sm font-semibold text-white transition hover:opacity-90"
               style={{ background: "var(--primary)" }}
             >
-              <Download size={16} strokeWidth={1.75} />
+              <GlassIcon icon={Download} tone="slate" size="sm" />
               View Tailored Resume
             </a>
           ) : (
             <GenerateResumeButton userId={userId} token={token} matchId={match.id} />
           )}
           <CoverLetterButton userId={userId} token={token} match={match} />
+        <EditResumeButton userId={userId} token={token} match={match} />
+          <EditResumeButton userId={userId} token={token} match={match} />
           {hasApply && (
             <a
               href={`${API_URL}/r/${match.id}`}
@@ -1345,7 +1369,7 @@ function JobCard({ match, index, userId, token }: { match: UserJob; index: numbe
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md text-sm font-semibold text-white transition hover:opacity-90"
             style={{ background: "var(--primary)" }}
           >
-            <Download size={16} strokeWidth={1.75} />
+            <GlassIcon icon={Download} tone="slate" size="sm" />
             View Tailored Resume
           </a>
         ) : pdfStuckOrFailed ? (
@@ -1360,6 +1384,7 @@ function JobCard({ match, index, userId, token }: { match: UserJob; index: numbe
         )}
 
         <CoverLetterButton userId={userId} token={token} match={match} />
+        <EditResumeButton userId={userId} token={token} match={match} />
 
         {hasApply ? (
           <a
@@ -1802,7 +1827,7 @@ async function fetchDashboardWithRetry(
       await new Promise((resolve) => setTimeout(resolve, DASHBOARD_RETRY_DELAYS_MS[attempt]));
     }
     try {
-      const res = await fetch(`${API_URL}/api/users/${userId}/dashboard?t=${encodeURIComponent(token)}`);
+      const res = await fetch(`${API_URL}/api/users/${userId}/dashboard?t=${encodeURIComponent(token)}`, { credentials: "include" });
       if (res.ok) {
         const data = await res.json();
         return { user: data.user, jobs: (data.jobs as any) || [] };
@@ -1917,6 +1942,253 @@ function RequestLinkForm() {
         {state === "sending" ? "Sending…" : "Email me my link"}
       </button>
     </div>
+  );
+}
+
+// ── Interactive Resume Editor + Live Match % ─────────────────────────────────
+function EditResumeButton({ userId, token, match }: { userId: string; token: string; match: UserJob }) {
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [resumeText, setResumeText] = useState("");
+  const [originalText, setOriginalText] = useState("");
+  const [templateName, setTemplateName] = useState("professional");
+  const [keywords, setKeywords] = useState<string[]>([]);
+  const [pdfUrl, setPdfUrl] = useState<string | null>(match.pdf_url);
+  const [error, setError] = useState("");
+  const [savedNotice, setSavedNotice] = useState("");
+
+  const openEditor = async () => {
+    setOpen(true);
+    setLoading(true);
+    setError("");
+    setSavedNotice("");
+    try {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/resume?t=${encodeURIComponent(token)}`, { credentials: "include" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Couldn't load resume for editing.");
+      setResumeText(data.resume_text || "");
+      setOriginalText(data.resume_text || "");
+      setTemplateName(data.template_name || "professional");
+      setKeywords(Array.isArray(data.job_keywords) ? data.job_keywords : []);
+      setPdfUrl(data.pdf_url || match.pdf_url);
+    } catch (e: any) {
+      setError(e.message || "Couldn't load resume.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Live keyword match % calculation as the user edits
+  const lowerText = resumeText.toLowerCase();
+  const matchedTerms = keywords.filter((kw) => lowerText.includes(kw));
+  const missingTerms = keywords.filter((kw) => !lowerText.includes(kw));
+  const liveMatchPct = keywords.length > 0
+    ? Math.min(99, Math.max(10, Math.round((matchedTerms.length / keywords.length) * 100)))
+    : Math.round(match.match_score || 75);
+
+  const matchColor = liveMatchPct >= 75 ? "#15803D" : liveMatchPct >= 50 ? "#B45309" : "#B91C1C";
+  const matchBarBg = liveMatchPct >= 75 ? "#16A34A" : liveMatchPct >= 50 ? "#F59E0B" : "#EF4444";
+
+  const saveAndDownload = async () => {
+    if (!resumeText.trim()) return;
+    setSaving(true);
+    setError("");
+    setSavedNotice("");
+    try {
+      const res = await fetch(`${API_URL}/api/users/${userId}/matches/${match.id}/resume?t=${encodeURIComponent(token)}`, {
+        credentials: "include",
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ resume_text: resumeText, template_name: templateName }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Couldn't save and render PDF.");
+      setPdfUrl(data.pdf_url);
+      setOriginalText(resumeText);
+      setSavedNotice("PDF updated! Opening download…");
+      window.dispatchEvent(new Event(REFRESH_EVENT));
+      if (data.pdf_url) {
+        window.open(data.pdf_url, "_blank", "noopener,noreferrer");
+      }
+    } catch (e: any) {
+      setError(e.message || "Save failed.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={openEditor}
+        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md text-sm font-semibold transition hover:bg-[var(--surface-muted)]"
+        style={{ border: "1px solid var(--border)", color: "var(--text)" }}
+      >
+        <GlassIcon icon={Pencil} tone="amber" size="sm" />
+        Edit Resume
+      </button>
+
+      {open && (
+        <ModalPortal>
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setOpen(false)}>
+            <div
+              className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-xl shadow-xl overflow-hidden"
+              style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text)" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Header + Live Match % */}
+              <div className="px-6 py-4 flex flex-wrap items-center justify-between gap-4" style={{ borderBottom: "1px solid var(--border)" }}>
+                <div>
+                  <h3 className="text-base font-bold" style={{ color: "var(--text)" }}>
+                    Edit Resume — {match.jobs.title}
+                  </h3>
+                  <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                    {match.jobs.company} · Changes update your match % live and regenerate your PDF
+                  </p>
+                </div>
+                <div className="flex items-center gap-3">
+                  <div className="px-3 py-1.5 rounded-lg" style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}>
+                    <div className="flex items-center justify-between gap-3 text-xs font-semibold">
+                      <span style={{ color: "var(--text-muted)" }}>Live Match</span>
+                      <span style={{ color: matchColor }}>{liveMatchPct}%</span>
+                    </div>
+                    <div className="w-28 h-1.5 rounded-full mt-1 overflow-hidden" style={{ background: "var(--border)" }}>
+                      <div className="h-full rounded-full transition-all duration-200" style={{ width: `${liveMatchPct}%`, background: matchBarBg }} />
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOpen(false)}
+                    className="px-2.5 py-1.5 rounded-md text-xs font-semibold hover:bg-[var(--surface-muted)]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+
+              {/* Body */}
+              <div className="flex-1 overflow-y-auto p-6 grid grid-cols-1 lg:grid-cols-3 gap-5">
+                <div className="lg:col-span-2 flex flex-col gap-3">
+                  {loading ? (
+                    <Skeleton className="h-96 w-full" />
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--text-muted)" }}>
+                          Resume Content (Plain Text Sections: SUMMARY, PROFESSIONAL EXPERIENCE, PROJECTS, SKILLS, EDUCATION)
+                        </label>
+                        <select
+                          value={templateName}
+                          onChange={(e) => setTemplateName(e.target.value)}
+                          className="text-xs px-2.5 py-1.5 rounded-md outline-none"
+                          style={{ background: "var(--surface-muted)", border: "1px solid var(--border)", color: "var(--text)" }}
+                        >
+                          <option value="professional">Template: Professional</option>
+                          <option value="modern">Template: Modern</option>
+                          <option value="classic">Template: Classic</option>
+                          <option value="minimal">Template: Minimal</option>
+                        </select>
+                      </div>
+                      <textarea
+                        value={resumeText}
+                        onChange={(e) => setResumeText(e.target.value)}
+                        rows={18}
+                        className="w-full rounded-lg p-3.5 text-sm font-mono leading-relaxed outline-none focus:border-[var(--primary)]"
+                        style={{ background: "var(--bg)", border: "1px solid var(--border)", color: "var(--text)" }}
+                      />
+                    </>
+                  )}
+                </div>
+
+                {/* Live Keyword Coach */}
+                <div className="space-y-4">
+                  <div className="rounded-lg p-4" style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}>
+                    <div className="text-xs font-semibold uppercase tracking-wide mb-2" style={{ color: "#15803D" }}>
+                      Matched Keywords ({matchedTerms.length})
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {matchedTerms.length === 0 ? (
+                        <span className="text-xs" style={{ color: "var(--text-muted)" }}>None matched yet.</span>
+                      ) : (
+                        matchedTerms.map((kw) => (
+                          <span key={kw} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium" style={{ background: "#DCFCE7", color: "#15803D" }}>
+                            <Check size={11} /> {kw}
+                          </span>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg p-4" style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}>
+                    <div className="text-xs font-semibold uppercase tracking-wide mb-2" style={{ color: "#B45309" }}>
+                      Missing from Job ({missingTerms.length})
+                    </div>
+                    <p className="text-xs mb-2" style={{ color: "var(--text-muted)" }}>
+                      Add relevant skills you genuinely have to boost your match %.
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {missingTerms.length === 0 ? (
+                        <span className="text-xs" style={{ color: "#15803D" }}>Great coverage!</span>
+                      ) : (
+                        missingTerms.map((kw) => (
+                          <span key={kw} className="px-2 py-0.5 rounded-full text-xs font-medium" style={{ background: "#FEF3C7", color: "#B45309" }}>
+                            {kw}
+                          </span>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Footer */}
+              <div className="px-6 py-4 flex flex-wrap items-center justify-between gap-3" style={{ borderTop: "1px solid var(--border)" }}>
+                <div className="text-xs">
+                  {error && <span style={{ color: "var(--coral)" }}>{error}</span>}
+                  {savedNotice && <span style={{ color: "#15803D" }}>{savedNotice}</span>}
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {resumeText !== originalText && (
+                    <button
+                      type="button"
+                      onClick={() => setResumeText(originalText)}
+                      className="px-3.5 py-2 rounded-md text-xs font-semibold transition hover:bg-[var(--surface-muted)]"
+                      style={{ border: "1px solid var(--border)", color: "var(--text-muted)" }}
+                    >
+                      Reset edits
+                    </button>
+                  )}
+                  {pdfUrl && (
+                    <a
+                      href={pdfUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-semibold transition hover:bg-[var(--surface-muted)]"
+                      style={{ border: "1px solid var(--border)", color: "var(--text)" }}
+                    >
+                      <Download size={14} /> Current PDF
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={saveAndDownload}
+                    disabled={saving || loading || !resumeText.trim()}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                    style={{ background: "var(--primary)" }}
+                  >
+                    <Download size={15} />
+                    {saving ? "Rendering PDF…" : "Save & Download PDF"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </ModalPortal>
+      )}
+    </>
   );
 }
 
@@ -2078,6 +2350,7 @@ function DashboardContent() {
         // tier restarting mid-request is common enough that "set up your
         // profile again" would be actively wrong advice here.
         if (e instanceof TokenRejectedError) {
+          if (!paramToken) clearStoredProfile();
           setErrorKind("bad-token");
         } else {
           setErrorKind(/couldn.t find a profile/i.test(e.message) ? "no-profile" : "load-failed");
@@ -2123,7 +2396,15 @@ function DashboardContent() {
               Set up my profile
             </a>
           ) : errorKind === "bad-token" ? (
-            <RequestLinkForm />
+            <div className="space-y-4">
+              <RequestLinkForm />
+              <div className="pt-2 border-t text-xs" style={{ borderColor: "var(--border)", color: "var(--text-muted)" }}>
+                New here or migrated account?{" "}
+                <a href="/signup" className="font-semibold underline" style={{ color: "var(--primary)" }}>
+                  Set up a new profile
+                </a>
+              </div>
+            </div>
           ) : (
             <button
               type="button"
@@ -2585,7 +2866,7 @@ function DashboardContent() {
         </div>
 
         <div className="mt-12 text-center text-sm" style={{ color: "var(--text-muted)" }}>
-          <p>New matches every morning</p>
+          <p>New matches every morning · Powered by <a href="https://dctwu.com" target="_blank" rel="noopener noreferrer" className="hover:underline" style={{ color: "var(--text)" }}>dctwu.com</a></p>
           <p className="mt-1">
             Questions?{" "}
             <a href="mailto:gargey@dctwu.com" className="hover:underline" style={{ color: "var(--primary)" }}>

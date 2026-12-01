@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from database.supabase_client import get_supabase  # noqa: E402
+from database.neon_client import get_db  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
 logger = logging.getLogger(__name__)
@@ -219,23 +219,23 @@ FAKE_JOBS = [
 
 
 # ── Seed Functions ────────────────────────────────────────────────────────────
-def clear_test_data(supabase):
+def clear_test_data(db):
     """Remove all seed data — useful for re-running."""
     logger.info("Clearing existing test data...")
     try:
-        supabase.table("user_jobs").delete().neq("id", "00000000-0000-0000-0000-000000000000").execute()
-        supabase.table("users").delete().eq("email", TEST_USER["email"]).execute()
-        supabase.table("jobs").delete().eq("source", "test_seed").execute()
+        db.table("user_jobs").delete().neq("id", "00000000-0000-0000-0000-000000000000").execute()
+        db.table("users").delete().eq("email", TEST_USER["email"]).execute()
+        db.table("jobs").delete().eq("source", "test_seed").execute()
         logger.info("   Cleared OK")
     except Exception as e:
         logger.warning(f"   Clear failed (may be fine on first run): {e}")
 
 
-def seed_user(supabase) -> str:
+def seed_user(db) -> str:
     """Insert test user. Returns the user's UUID."""
     logger.info(f"Seeding test user: {TEST_USER['email']}")
     resp = (
-        supabase.table("users")
+        db.table("users")
         .upsert(TEST_USER, on_conflict="email", ignore_duplicates=False)
         .execute()
     )
@@ -244,11 +244,11 @@ def seed_user(supabase) -> str:
     return user_id
 
 
-def seed_jobs(supabase) -> list:
+def seed_jobs(db) -> list:
     """Insert fake test jobs. Returns list of job UUIDs."""
     logger.info(f"Seeding {len(FAKE_JOBS)} test jobs...")
     resp = (
-        supabase.table("jobs")
+        db.table("jobs")
         .upsert(FAKE_JOBS, on_conflict="source_url", ignore_duplicates=False)
         .execute()
     )
@@ -274,11 +274,11 @@ def print_summary(user_id: str, job_ids: list):
 
 
 if __name__ == "__main__":
-    supabase = get_supabase()
+    db = get_db()
 
     if "--clear" in sys.argv:
-        clear_test_data(supabase)
+        clear_test_data(db)
 
-    user_id = seed_user(supabase)
-    job_ids = seed_jobs(supabase)
+    user_id = seed_user(db)
+    job_ids = seed_jobs(db)
     print_summary(user_id, job_ids)

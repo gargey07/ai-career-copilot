@@ -54,7 +54,7 @@ def _run(db, token="secret"):
 
 def test_scan_flags_only_the_bad_row(monkeypatch):
     db = _FakeSupabase(_rows())
-    monkeypatch.setattr(admin_module, "get_supabase", lambda: db)
+    monkeypatch.setattr(admin_module, "get_db", lambda: db)
     monkeypatch.setattr(admin_module.settings, "admin_token", "secret")
 
     result = _run(db)
@@ -63,12 +63,12 @@ def test_scan_flags_only_the_bad_row(monkeypatch):
     flagged = result["flagged"][0]
     assert flagged["user_id"] == "u2"
     assert flagged["email"] == "gargeypatel123@gmial.com"
-    assert "gargey@dctwu.com" in flagged["problem"]
+    assert "gargeypatel123@gmail.com" in flagged["problem"]
 
 
 def test_scan_empty_when_nothing_bad(monkeypatch):
     db = _FakeSupabase([r for r in _rows() if r["id"] != "u2"])
-    monkeypatch.setattr(admin_module, "get_supabase", lambda: db)
+    monkeypatch.setattr(admin_module, "get_db", lambda: db)
     monkeypatch.setattr(admin_module.settings, "admin_token", "secret")
 
     result = _run(db)
@@ -80,7 +80,7 @@ def test_scan_requires_valid_admin_token(monkeypatch):
     from fastapi import HTTPException
 
     db = _FakeSupabase(_rows())
-    monkeypatch.setattr(admin_module, "get_supabase", lambda: db)
+    monkeypatch.setattr(admin_module, "get_db", lambda: db)
     monkeypatch.setattr(admin_module.settings, "admin_token", "secret")
 
     try:

@@ -65,7 +65,7 @@ class _FakeSupabase:
 
 def _patch(monkeypatch, db):
     monkeypatch.setattr(users_module, "verify_dashboard_token", lambda t: "u1" if t == "good" else None)
-    monkeypatch.setattr(users_module, "get_supabase", lambda: db)
+    monkeypatch.setattr(users_module, "get_db", lambda: db)
 
 
 # ── save ──────────────────────────────────────────────────────────────────────

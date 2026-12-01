@@ -13,25 +13,22 @@ import api.routes.admin as admin_module
 from api.routes.admin import _rematch_user, rematch_user_now
 
 
-class _BG:
-    def __init__(self):
-        self.tasks = []
-
-    def add_task(self, fn, *a, **k):
-        self.tasks.append((fn, a, k))
-
-
-def test_rematch_endpoint_schedules_and_requires_admin(monkeypatch):
+def test_rematch_endpoint_runs_and_requires_admin(monkeypatch):
     monkeypatch.setattr(admin_module.settings, "admin_token", "secret")
+    called = []
 
-    bg = _BG()
-    result = asyncio.run(rematch_user_now("u1", background_tasks=bg, token="secret"))
-    assert result["status"] == "started"
-    # audit + the actual re-match both scheduled, none run inline.
-    assert any(fn is _rematch_user for fn, _, _ in bg.tasks)
+    async def fake_rematch(uid):
+        called.append(uid)
+
+    monkeypatch.setattr(admin_module, "_rematch_user", fake_rematch)
+    monkeypatch.setattr(admin_module, "_audit", lambda *a, **k: None)
+
+    result = asyncio.run(rematch_user_now("u1", token="secret"))
+    assert result["status"] == "done"
+    assert called == ["u1"]
 
     with pytest.raises(HTTPException) as e:
-        asyncio.run(rematch_user_now("u1", background_tasks=_BG(), token="wrong"))
+        asyncio.run(rematch_user_now("u1", token="wrong"))
     assert e.value.status_code == 403
 
 
@@ -63,7 +60,7 @@ class _FakeSupabase:
 def test_rematch_user_runs_fetch_match_generate(monkeypatch):
     calls = {"fetch": [], "match": 0, "store": 0, "generate": 0}
 
-    monkeypatch.setattr(admin_module, "get_supabase",
+    monkeypatch.setattr(admin_module, "get_db",
                         lambda: _FakeSupabase({"job_category": "hr_recruiter", "preferred_locations": []}))
     monkeypatch.setattr(admin_module.settings, "fetch_queries_per_category", 3)
 
@@ -106,5 +103,5 @@ def test_rematch_user_never_raises_on_failure(monkeypatch):
     class _Boom(_FakeSupabase):
         def execute(self):
             raise RuntimeError("db down")
-    monkeypatch.setattr(admin_module, "get_supabase", lambda: _Boom({}))
+    monkeypatch.setattr(admin_module, "get_db", lambda: _Boom({}))
     asyncio.run(_rematch_user("u1"))  # no exception = pass

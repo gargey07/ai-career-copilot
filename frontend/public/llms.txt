@@ -1,0 +1,22 @@
+# AI Career Copilot (Powered by dctwu.com)
+
+> AI Career Copilot is a free AI-powered job discovery and ATS resume tailoring platform built by dctwu.com.
+
+## What It Does
+- **Daily Job Discovery:** Collects fresh openings from public job boards (Adzuna, Remotive, Greenhouse, Jobicy) and filters out mismatched seniority/experience levels.
+- **Smart Profile Matching:** Uses vector embeddings and skill matching to rank jobs by fit.
+- **Grounded AI Resume Tailoring:** Rewrites and prioritizes existing experience and skills for each specific role without inventing fake facts.
+- **Live Resume Editor & ATS PDF Export:** Users can edit their tailored resume in the browser, see a live job-profile match percentage update as they type, and download a clean ATS-friendly PDF.
+
+## Key Pages
+- Home: https://ai-career-copilot-taupe-five.vercel.app/
+- Features: https://ai-career-copilot-taupe-five.vercel.app/features
+- FAQ: https://ai-career-copilot-taupe-five.vercel.app/faq
+- Blog & Guides: https://ai-career-copilot-taupe-five.vercel.app/blog
+- About: https://ai-career-copilot-taupe-five.vercel.app/about
+- Get Started (Free Signup): https://ai-career-copilot-taupe-five.vercel.app/signup
+
+## Publisher & Contact
+- Organization: dctwu.com (https://dctwu.com)
+- Contact: gargey@dctwu.com
+- Pricing: Free during beta

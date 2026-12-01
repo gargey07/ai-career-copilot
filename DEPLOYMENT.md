@@ -1,148 +1,75 @@
-# Deployment Guide — AI Career Copilot Backend
+# Deployment Guide — AI Career Copilot (Vercel Hobby + Neon Free)
 
-## CURRENT: Coolify on the Hostinger VPS (since 2026-07-10)
-
-The backend now deploys via Coolify. **Build Pack must be set to
-`Dockerfile`** (backend app → Build → Build Pack), base directory
-`/backend` — the Dockerfile is at `backend/Dockerfile`.
-
-Why Dockerfile and not Nixpacks: the 2026-07-13 production incident.
-Every PDF render failed with `cannot load library 'libgobject-2.0-0'`,
-which proved Nixpacks was silently ignoring `backend/nixpacks.toml`'s
-apt packages (glib is a hard dependency of libpango — it would have been
-present if that phase had run). The Dockerfile installs WeasyPrint's
-system libraries explicitly; after switching, confirm the
-`apt-get install … libglib2.0-0 …` layer appears in the Coolify build
-log. Chromium is deliberately not installed — WeasyPrint is the
-production PDF engine (`PDF_ENGINE` defaults to `weasyprint`).
-
-Everything below is the old Render guide, kept for reference.
+> **100% Free Tier Architecture ($0/month):** Runs completely inside one **Vercel** project (using Vercel Services + Vercel Schedules) paired with **Neon Serverless PostgreSQL** (`pgvector` + `BYTEA` file storage) and pure-Python `fpdf2` PDF generation.
 
 ---
 
-# Render Deployment Guide (HISTORICAL — migrated off 2026-07-10)
+## Architecture Overview
 
-## Overview
-
-The backend runs as two services on Render (free tier):
-1. **Web Service** — FastAPI app (`api/main.py`) serves the API + unsubscribe routes
-2. **Cron Job** — Calls `POST /digest/run` every 30 minutes; pipeline handles user-level cooldowns internally
+1. **Frontend Service (`frontend/`)** — Next.js served at `/`
+2. **Backend Service (`backend/`)** — Python FastAPI (`api.main:app`) served at `/api/*`, `/r/*`, and `/unsubscribe`
+3. **Database & File Storage (Neon Free)** — PostgreSQL with `pgvector` for embeddings and `stored_files` (`BYTEA`) for generated & uploaded PDFs
+4. **PDF Engine (`fpdf2`)** — Pure Python PDF renderer with zero native system library dependencies (`libpango` / `libcairo` / Chromium removed)
+5. **Cron Schedule** — Vercel Schedule (`*/30 * * * *`) hits `/api/cron/tick` authenticated via `CRON_SECRET`; pipeline enforces per-user cooldowns internally
 
 ---
 
-## 1. Deploy the Web Service
+## 1. Provision Neon Database & Apply Schema
 
-### Settings
-| Field | Value |
-|-------|-------|
-| **Name** | `ai-career-copilot-backend` |
-| **Environment** | Python 3 |
-| **Root Directory** | `backend` |
-| **Build Command** | `pip install -r requirements.txt && playwright install chromium` |
-| **Start Command** | `uvicorn api.main:app --host 0.0.0.0 --port $PORT` |
-| **Instance Type** | Free |
-| **Health Check Path** | `/health` |
-
-### Environment Variables (paste all from `backend/.env`)
-Copy every variable from your `.env` file into Render → Environment → Add Secret File or individual vars.
-
-**Critical vars:**
+1. Install/attach **Neon** via Vercel Marketplace (`vercel install neon` or Vercel Dashboard → Storage → Create Neon Serverless Postgres) and pull env vars, **or** copy your Neon pooled `DATABASE_URL`.
+2. Apply [`database/neon_schema.sql`](database/neon_schema.sql) once (idempotent):
+```bash
+psql "$DATABASE_URL" -f database/neon_schema.sql
 ```
-SUPABASE_URL=...
-SUPABASE_SERVICE_KEY=...
-GEMINI_API_KEY=...
-MISTRAL_API_KEY=...
-COHERE_API_KEY=...
-RESEND_API_KEY=...
-UNSUBSCRIBE_SECRET=<generate random 32-char string>
-CRON_SECRET=<generate random 32-char string — copy to cron job too>
-APP_BASE_URL=https://<your-render-service>.onrender.com
+
+---
+
+## 2. Configure Vercel Project & Environment Variables
+
+In Vercel Project Settings (**Root Directory must be blank / repo root** so [`vercel.json`](vercel.json) configures both `frontend` and `backend` services), set:
+
+```bash
+DATABASE_URL=postgresql://...          # Provided by Neon (or Vercel Neon integration)
+CRON_SECRET=<64-hex random secret>     # Auto-sent by Vercel Cron as Bearer token
+APP_SECRET_KEY=<64-hex random secret>  # Signing key for dashboard tokens, file tokens, and unsubscribe links
+ADMIN_TOKEN=<64-hex random secret>     # Admin dashboard bearer token
+GEMINI_API_KEY=...                     # Primary AI provider (and optional MISTRAL/GROQ/COHERE/GITHUB_TOKEN)
+RESEND_API_KEY=...                     # Email delivery (or GMAIL_USER + GMAIL_APP_PASSWORD)
+ADZUNA_APP_ID=...                      # Job fetcher
+ADZUNA_APP_KEY=...
 APP_ENV=production
 ```
 
-> **Generate secrets:**
-> ```bash
-> python3 -c "import secrets; print(secrets.token_hex(32))"
-> ```
-
----
-
-## 2. Deploy the Cron Job (T-005)
-
-### Settings
-| Field | Value |
-|-------|-------|
-| **Name** | `ai-copilot-cron` |
-| **Schedule** | `*/30 * * * *` *(every 30 minutes)* |
-| **Command** | `curl -s -X POST https://<your-web-service>.onrender.com/digest/run -H "X-Cron-Secret: $CRON_SECRET"` |
-
-### Environment Variables
-Only needs one:
-```
-CRON_SECRET=<same value as the web service>
-```
-
-> **Why every 30 minutes?**
-> The pipeline's 20hr cooldown (`MIN_DIGEST_GAP_HOURS=20`) ensures no user gets double-emailed.
-> Running the cron every 30 min means users within different time zones get their digest at the right local time once we support `preferred_digest_time`.
-
----
-
-## 3. Verify Deployment
-
-After deploy, test:
+Generate secrets locally with:
 ```bash
-# Health check
-curl https://<your-service>.onrender.com/health
-
-# Trigger digest manually (with secret)
-curl -X POST https://<your-service>.onrender.com/digest/run \
-  -H "X-Cron-Secret: your-cron-secret"
-
-# Without secret (should return 401)
-curl -X POST https://<your-service>.onrender.com/digest/run
-```
-
-Expected response from `/digest/run`:
-```json
-{
-  "status": "accepted",
-  "message": "Pipeline started in background",
-  "test_mode": false,
-  "triggered_at": "2026-07-03T16:00:00+00:00"
-}
+python3 -c "import secrets; print(secrets.token_hex(32))"
 ```
 
 ---
 
-## 4. Frontend (Vercel)
+## 3. Deploy
 
 ```bash
-cd frontend
 vercel --prod
 ```
 
-Add these to Vercel environment:
-```
-NEXT_PUBLIC_SUPABASE_URL=https://odnysgpixuhgozoczwpu.supabase.co
-NEXT_PUBLIC_SUPABASE_ANON_KEY=eyJ...
-NEXT_PUBLIC_API_URL=https://<your-render-service>.onrender.com
+---
+
+## 4. Verify Deployment
+
+```bash
+# Health check (verifies Neon connectivity)
+curl https://<your-app>.vercel.app/health
+
+# Trigger scheduler tick manually (should return 401 without secret)
+curl -X POST https://<your-app>.vercel.app/api/cron/tick \
+  -H "Authorization: Bearer $CRON_SECRET"
 ```
 
 ---
 
-## 5. Free Tier Limits
+## 5. Free Tier Notes & Cold Starts
 
-| Service | Limit | Notes |
-|---------|-------|-------|
-| Render Web | 750 hrs/month | Spins down after 15min idle |
-| Render Cron | 500 runs/month | ~350 for 30-min schedule |
-| Supabase | 500MB DB, 1GB Storage | Plenty for beta |
-| Resend | 3,000 emails/month | ~100 users/day |
-| Gemini | 200 req/day | 3rd fallback in chain |
-| Mistral | ~rate limited | 4th fallback |
-| Cohere | 1,000 req/month | 5th fallback |
-
-> **Cold start note:** Free Render services spin down after 15 minutes of inactivity.
-> The cron job's first request each day may take 30-60 seconds to warm up.
-> This is acceptable since the digest is sent in the background anyway.
+- **Vercel Hobby:** Free; Serverless Python Functions wake cleanly in ~1–2s (`WarmBackend` component pings `/health` on landing/signup).
+- **Neon Free:** Scales to zero after 5 min idle and wakes on first query in ~500ms–1s; `backend/database/neon_client.py` automatically retries transient cold-wake `OperationalError`/`InterfaceError` connections.
+- **Upload Limit:** Resume uploads are capped at **4 MB** (`MAX_UPLOAD_BYTES`) to stay within Vercel Serverless request payload limits (`4.5 MB`).

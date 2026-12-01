@@ -9,34 +9,33 @@
 
 ## Quick Start (Local Development)
 
-### 1. Start local database & Redis
+### 1. Start local PostgreSQL (`pgvector`) or connect Neon
 ```bash
 cd docker
 docker-compose up -d
+# Or point DATABASE_URL in backend/.env to your free Neon PostgreSQL database
 ```
 
-### 2. Set up backend
+### 2. Run database schema
+Apply [`database/neon_schema.sql`](database/neon_schema.sql) (which includes extensions, tables, indexes, `stored_files`, and the `match_jobs` SQL function):
+```bash
+psql "$DATABASE_URL" -f database/neon_schema.sql
+```
+
+### 3. Set up backend
 ```bash
 cd backend
 python -m venv venv && source venv/bin/activate  # Mac/Linux
 pip install -r requirements.txt
-cp .env.example .env   # fill in your API keys
-```
-
-### 3. Run database schema
-Go to Supabase Dashboard → SQL Editor → Paste contents of `database/schema.sql` → Run
-
-**Also run the pgvector match function** — copy it from:
-```bash
-python backend/core/matcher.py
+cp .env.example .env   # fill in DATABASE_URL, CRON_SECRET, APP_SECRET_KEY, and API keys
 ```
 
 ### 4. Test the backend
 ```bash
 cd backend
 
-# Test DB connection
-python database/supabase_client.py
+# Test Neon DB connection
+python database/neon_client.py
 
 # Test job fetching
 python jobs/fetchers.py
@@ -44,8 +43,8 @@ python jobs/fetchers.py
 # Test AI provider
 python core/ai.py
 
-# Run full pipeline (test mode)
-python pipeline.py --test
+# Run pytest suite
+venv/bin/python -m pytest tests -v
 ```
 
 ### 5. Start API server
@@ -59,45 +58,47 @@ uvicorn api.main:app --reload
 ```bash
 cd frontend
 npm install
-cp .env.local.example .env.local   # fill in Supabase keys
+cp .env.local.example .env.local   # NEXT_PUBLIC_API_URL=http://localhost:8000
 npm run dev
 # Open: http://localhost:3000
 ```
 
 ---
 
-## Deploy (Free Tier)
+## Deploy (100% Free Tier — Vercel Hobby + Neon Free)
 
-### Backend → Render
-1. Push this repo to GitHub, then in Render click **New → Blueprint** and point it at the repo — it reads `render.yaml` at the repo root automatically.
-2. In the service's **Environment** tab, fill in the vars marked `sync: false` (Supabase keys, AI provider keys, etc. — see `backend/.env.example`). `FRONTEND_URL` should be your Vercel URL once you have it (step below).
-3. Render gives you a URL like `https://ai-career-copilot-api.onrender.com`. Free tier sleeps after 15 min idle — the first request after that takes ~30-60s to wake up.
+Everything runs inside **one Vercel project** using **Vercel Services** (`vercel.json` at repo root) + **Neon Serverless PostgreSQL**:
+- **Frontend (`frontend`)**: Next.js web app served at `/`
+- **Backend (`backend`)**: Python FastAPI service (`api.main:app`) serving `/api/*`, `/r/*`, and `/unsubscribe`
+- **Database & Files**: Neon Serverless PostgreSQL (`pgvector` + `stored_files` `BYTEA` table)
+- **PDF Generation**: Pure-Python `fpdf2` (zero headless browser or native Linux dependencies)
+- **Daily Pipeline Cron**: Vercel Schedules (`*/30 * * * *` → `/api/cron/tick`, authenticated with `CRON_SECRET`)
 
-### Frontend → Vercel
-1. Import the repo in Vercel and set **Root Directory** to `frontend` (Project Settings → General — required since this is a monorepo).
-2. Add env vars from `frontend/.env.local.example`, setting `NEXT_PUBLIC_API_URL` to your Render URL from above.
-3. Deploy. Once you have the Vercel URL, set it as `FRONTEND_URL` on the Render backend so CORS allows requests from it.
+1. Provision a free **Neon** database (via Vercel Marketplace Neon integration or neon.tech) and apply `database/neon_schema.sql`.
+2. In Vercel Project Settings (at repo root, leave Root Directory blank so `vercel.json` controls both services), set `DATABASE_URL`, `CRON_SECRET`, `APP_SECRET_KEY`, `ADMIN_TOKEN`, `GEMINI_API_KEY`, etc.
+3. Deploy via `vercel --prod` or git push.
 
 ---
 
 ## Documentation
 - [Product Requirements](docs/PRD.md)
 - [Technical Architecture](docs/TECH.md)
-- [API Keys Setup Guide](Try%20auto%20Job/README.md)
+- [Deployment Guide](DEPLOYMENT.md)
 
 ---
 
 ## Project Structure
 ```
 ai-career-copilot/
+├── vercel.json             ← Vercel Services (frontend + backend) & Cron schedule
 ├── docs/                   ← PRD, TECH, guides
-├── database/               ← SQL schema, migrations
-├── docker/                 ← Docker Compose (local DB + Redis)
+├── database/               ← Unified neon_schema.sql (pgvector + stored_files)
+├── docker/                 ← Docker Compose (local pgvector PostgreSQL)
 ├── backend/
-│   ├── api/                ← FastAPI routes
-│   ├── core/               ← AI, Matcher, Optimizer, PDF, Email
-│   ├── jobs/               ← Job fetchers (Adzuna, JSearch)
-│   ├── database/           ← Supabase client
+│   ├── api/                ← FastAPI routes (/api/*, /api/files/*, /api/cron/tick)
+│   ├── core/               ← AI, Matcher, Optimizer, fpdf2 PDF, Email, Scheduler
+│   ├── jobs/               ← Job fetchers (Adzuna, JSearch, Arbeitnow, Remotive)
+│   ├── database/           ← Neon psycopg client
 │   └── pipeline.py         ← Main daily runner
 └── frontend/               ← Next.js app
 ```

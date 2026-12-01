@@ -1,108 +1,163 @@
-import { Briefcase, Sparkles, Mail, Target, ArrowRight } from "lucide-react";
-import { BrandMark } from "@/components/BrandMark";
-import { NavCta } from "@/components/NavCta";
+import { Briefcase, Sparkles, Mail, Target, ArrowRight, CheckCircle2 } from "lucide-react";
+import { PublicHeader, PublicFooter } from "@/components/PublicChrome";
 import { HeroCtas } from "@/components/HeroCtas";
 import { WarmBackend } from "@/components/WarmBackend";
 import { RefCapture } from "@/components/RefCapture";
-import { AiDisclosure } from "@/components/AiDisclosure";
-import { BRAND_NAME } from "@/lib/brand";
+import { GlassIcon, type GlassTone } from "@/components/ui/GlassIcon";
+import { Reveal } from "@/components/ui/Motion";
+import { HeroInteractivePreview, LiveMatchShowcase } from "@/components/HeroInteractivePreview";
+import { BRAND_NAME, POWERED_BY_NAME } from "@/lib/brand";
+import { FAQS, BLOG_POSTS } from "@/lib/content";
 import type { LucideIcon } from "lucide-react";
 
-// ── Features Data ─────────────────────────────────────────────────────────────
-// Trust rule (docs/PRODUCT_STRATEGY_BETA.md): no invented numbers, no internal
-// implementation names, no promises about features that aren't live yet.
-const features: { icon: LucideIcon; title: string; desc: string }[] = [
-  { icon: Briefcase, title: "Fresh Jobs Daily", desc: "New openings collected from multiple job boards every day — automatically." },
-  { icon: Sparkles, title: "AI Resume Tailoring", desc: "Your resume, rewritten for each job with ATS keywords. Never invented, never generic." },
-  { icon: Mail, title: "Morning Briefing", desc: "Start each day with your top matches, ranked and ready on your dashboard." },
-  { icon: Target, title: "Smart Matching", desc: "AI ranks every job by how well it fits your profile — no wasted time." },
+const features: { icon: LucideIcon; tone: GlassTone; title: string; desc: string }[] = [
+  { icon: Briefcase, tone: "blue", title: "Fresh Jobs Daily", desc: "New openings collected from multiple job boards every day — automatically." },
+  { icon: Sparkles, tone: "violet", title: "AI Resume Tailoring", desc: "Your resume, rewritten for each job with ATS keywords. Edit anytime with live match %." },
+  { icon: Mail, tone: "amber", title: "Morning Briefing", desc: "Start each day with your top matches, ranked and ready on your dashboard." },
+  { icon: Target, tone: "emerald", title: "Smart Matching", desc: "AI ranks every job by how well it fits your profile — no wasted time." },
 ];
 
 const steps = [
   { num: "01", title: "Set Up Your Profile", desc: "Bring your resume or start from scratch. Takes 3 minutes." },
   { num: "02", title: "We Collect Jobs", desc: "We scan multiple job boards every day so you don't have to." },
   { num: "03", title: "AI Matches & Tailors", desc: "Your top matches are ranked, each with a resume tailored to the role." },
-  { num: "04", title: "Apply in Minutes", desc: "Open your morning briefing, pick a job, click apply. Done." },
+  { num: "04", title: "Edit, Check Match % & Apply", desc: "Tweak your resume with live match %, download a clean ATS PDF, and apply in minutes." },
 ];
 
-// Honest answers only (trust rule above) — these are the questions people
-// actually check before giving a job tool their resume.
-const faqs: { q: string; a: string }[] = [
-  {
-    q: "Is it really free?",
-    a: "Yes — completely free during the beta, no credit card, no trial countdown. If paid plans ever arrive, beta users will hear it from us first.",
-  },
-  {
-    q: "Does the AI make things up on my resume?",
-    a: "No. The AI only rearranges, rephrases, and highlights what's already in your resume to match each job. It never invents experience, skills, or achievements — that rule is built into the system.",
-  },
-  {
-    q: "What do you do with my resume and data?",
-    a: "Your resume is stored privately and used only to match jobs and tailor applications for you. We don't sell data or share it with recruiters. Deleting your account deletes your data.",
-  },
-  {
-    q: "Are the job listings verified?",
-    a: "Jobs come from public job boards. We can't verify whether a listing is still open, the poster's legitimacy, or salary accuracy — always double-check before applying. We say this everywhere because honesty beats hype.",
-  },
-  {
-    q: "Can I stop the emails?",
-    a: "Anytime — every email has a one-click unsubscribe. Unsubscribing stops emails only; your matches keep updating on your dashboard.",
-  },
-];
+const HOME_FAQ_JSON_LD = {
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  mainEntity: FAQS.slice(0, 5).map((f) => ({
+    "@type": "Question",
+    name: f.q,
+    acceptedAnswer: { "@type": "Answer", text: f.a },
+  })),
+};
 
 export default function Home() {
   return (
-    <main className="min-h-screen" style={{ background: "var(--bg)", color: "var(--text)" }}>
-      {/* ── Nav ── */}
+    <main className="min-h-screen overflow-x-hidden relative" style={{ background: "var(--bg)", color: "var(--text)" }}>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(HOME_FAQ_JSON_LD) }}
+      />
       <WarmBackend />
       <RefCapture />
-      <nav className="flex items-center justify-between px-6 py-5 max-w-6xl mx-auto">
-        <BrandMark />
-        <NavCta />
-      </nav>
+      <PublicHeader />
 
-      {/* ── Hero ── */}
-      <section className="text-center px-6 pt-20 pb-24 max-w-4xl mx-auto">
+      {/* ── Hero (Responsive 2-Column with Moving Ambient Blobs & Floating Preview) ── */}
+      <section className="relative px-6 pt-14 pb-20 max-w-6xl mx-auto">
         <div
-          className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-sm mb-8"
-          style={{ background: "#FEF3C7", border: "1px solid #FDE68A", color: "#B45309" }}
-        >
-          <span className="w-2 h-2 rounded-full inline-block" style={{ background: "var(--primary)" }} />
-          Free Beta — now open
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-12 -left-16 w-72 h-72 rounded-full blur-3xl opacity-30 animate-blob"
+          style={{ background: "radial-gradient(circle, #FDE68A, transparent 70%)" }}
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-16 -right-12 w-80 h-80 rounded-full blur-3xl opacity-25 animate-blob"
+          style={{ background: "radial-gradient(circle, #BAE6FD, transparent 70%)", animationDelay: "3s" }}
+        />
+
+        <div className="relative grid lg:grid-cols-12 gap-10 items-center">
+          <div className="lg:col-span-7 text-center lg:text-left animate-fade-in">
+            <div
+              className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-xs sm:text-sm font-medium mb-6"
+              style={{ background: "#FEF3C7", border: "1px solid #FDE68A", color: "#B45309" }}
+            >
+              <span className="w-2 h-2 rounded-full inline-block animate-pulse" style={{ background: "var(--primary)" }} />
+              Free Beta · Powered by {POWERED_BY_NAME}
+            </div>
+
+            <h1 className="text-4xl sm:text-5xl lg:text-6xl font-extrabold leading-[1.08] tracking-tight mb-6" style={{ color: "var(--text)" }}>
+              Wake up to{" "}
+              <span className="text-gradient animate-gradient">perfect job matches</span>{" "}
+              every morning.
+            </h1>
+
+            <p className="text-base sm:text-lg lg:text-xl mb-8 mx-auto lg:mx-0" style={{ color: "var(--text-muted)", maxWidth: 580 }}>
+              {BRAND_NAME} finds the best jobs for you, tailors your resume with AI, lets you check your
+              live match % as you edit, and exports clean ATS PDFs.
+            </p>
+
+            <div className="flex flex-wrap justify-center lg:justify-start">
+              <HeroCtas />
+            </div>
+
+            <div className="mt-7 flex flex-wrap items-center justify-center lg:justify-start gap-4 text-xs font-medium" style={{ color: "var(--text-muted)" }}>
+              <span className="inline-flex items-center gap-1.5"><CheckCircle2 size={14} style={{ color: "#0F9D8C" }} /> 100% Free Beta</span>
+              <span className="inline-flex items-center gap-1.5"><CheckCircle2 size={14} style={{ color: "#0F9D8C" }} /> Live Match % Editor</span>
+              <span className="inline-flex items-center gap-1.5"><CheckCircle2 size={14} style={{ color: "#0F9D8C" }} /> Zero Fake Claims</span>
+            </div>
+          </div>
+
+          <div className="lg:col-span-5">
+            <HeroInteractivePreview />
+          </div>
         </div>
-
-        <h1 className="text-5xl md:text-7xl font-extrabold leading-tight mb-6" style={{ color: "var(--text)" }}>
-          Wake up to <span className="text-gradient">perfect job matches</span> every morning.
-        </h1>
-
-        <p className="text-lg md:text-xl mb-12 mx-auto" style={{ color: "var(--text-muted)", maxWidth: 600 }}>
-          {BRAND_NAME} finds the best jobs for you, tailors your resume with AI, and has everything
-          ready on your dashboard each morning. Apply in under 10 minutes.
-        </p>
-
-        <HeroCtas />
       </section>
 
       {/* ── Features ── */}
-      <section className="px-6 py-20 max-w-6xl mx-auto">
-        <h2 className="text-center text-3xl font-bold mb-12" style={{ color: "var(--text)" }}>
-          Everything automated. Nothing manual.
-        </h2>
-        <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-6">
-          {features.map((f) => (
-            <div
-              key={f.title}
-              className="rounded-lg p-6 transition hover:shadow-e2"
-              style={{ background: "var(--surface)", border: "1px solid var(--border)", boxShadow: "var(--shadow-e1)" }}
-            >
-              <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-md" style={{ background: "#FEF3C7" }}>
-                <f.icon size={22} strokeWidth={1.75} style={{ color: "var(--primary)" }} />
+      <section className="px-6 py-16 max-w-6xl mx-auto">
+        <Reveal>
+          <div className="flex flex-wrap items-end justify-between gap-4 mb-10">
+            <h2 className="text-3xl font-bold" style={{ color: "var(--text)" }}>
+              Everything automated. Nothing manual.
+            </h2>
+            <a href="/features" className="text-sm font-semibold hover:underline" style={{ color: "var(--primary)" }}>
+              Explore all features →
+            </a>
+          </div>
+        </Reveal>
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6">
+          {features.map((f, idx) => (
+            <Reveal key={f.title} delayMs={idx * 70}>
+              <div
+                className="group card-lift rounded-2xl p-6 h-full"
+                style={{ background: "var(--surface)", border: "1px solid var(--border)", boxShadow: "var(--shadow-e1)" }}
+              >
+                <div className="mb-4">
+                  <GlassIcon icon={f.icon} tone={f.tone} size="lg" />
+                </div>
+                <h3 className="font-semibold mb-2" style={{ color: "var(--text)" }}>{f.title}</h3>
+                <p className="text-sm leading-relaxed" style={{ color: "var(--text-muted)" }}>{f.desc}</p>
               </div>
-              <h3 className="font-semibold mb-2" style={{ color: "var(--text)" }}>{f.title}</h3>
-              <p className="text-sm leading-relaxed" style={{ color: "var(--text-muted)" }}>{f.desc}</p>
-            </div>
+            </Reveal>
           ))}
         </div>
+      </section>
+
+      {/* ── Visual Product Walkthrough: Edit & Live Match % ── */}
+      <section className="px-6 py-16 max-w-6xl mx-auto">
+        <Reveal>
+          <div
+            className="rounded-2xl p-6 sm:p-10 grid lg:grid-cols-12 gap-8 items-center"
+            style={{ background: "var(--surface)", border: "1px solid var(--border)", boxShadow: "var(--shadow-e2)" }}
+          >
+            <div className="lg:col-span-6">
+              <LiveMatchShowcase />
+            </div>
+            <div className="lg:col-span-6 space-y-4">
+              <span className="inline-block px-3 py-1 rounded-full text-xs font-semibold" style={{ background: "#DCFCE7", color: "#15803D" }}>
+                New · Live Resume Editor
+              </span>
+              <h2 className="text-2xl sm:text-3xl font-bold leading-snug">
+                Edit your resume and watch your match % climb in real time.
+              </h2>
+              <p className="text-sm sm:text-base leading-relaxed" style={{ color: "var(--text-muted)" }}>
+                Never guess what an ATS or recruiter is looking for. Open any matched job on your dashboard, tweak your bullets, see matched and missing keywords update as you type, and download a crisp PDF in one click.
+              </p>
+              <div className="pt-2">
+                <a
+                  href="/signup"
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-sm font-semibold text-white transition hover:opacity-90"
+                  style={{ background: "var(--primary)" }}
+                >
+                  Try it free <ArrowRight size={16} />
+                </a>
+              </div>
+            </div>
+          </div>
+        </Reveal>
       </section>
 
       {/* ── How It Works ── */}
@@ -126,11 +181,40 @@ export default function Home() {
         </div>
       </section>
 
+      {/* ── Latest Guides (SEO / GEO / AEO) ── */}
+      <section className="px-6 py-16 max-w-6xl mx-auto">
+        <div className="flex flex-wrap items-end justify-between gap-4 mb-8">
+          <h2 className="text-3xl font-bold" style={{ color: "var(--text)" }}>Job search &amp; ATS guides</h2>
+          <a href="/blog" className="text-sm font-semibold hover:underline" style={{ color: "var(--primary)" }}>
+            Read all guides →
+          </a>
+        </div>
+        <div className="grid md:grid-cols-3 gap-6">
+          {BLOG_POSTS.map((post) => (
+            <a
+              key={post.slug}
+              href={`/blog/${post.slug}`}
+              className="rounded-xl p-6 transition hover:shadow-md block"
+              style={{ background: "var(--surface)", border: "1px solid var(--border)", boxShadow: "var(--shadow-e1)" }}
+            >
+              <span className="text-xs font-semibold" style={{ color: "var(--primary)" }}>{post.category}</span>
+              <h3 className="font-bold text-base mt-1.5 mb-2" style={{ color: "var(--text)" }}>{post.title}</h3>
+              <p className="text-sm line-clamp-3" style={{ color: "var(--text-muted)" }}>{post.description}</p>
+            </a>
+          ))}
+        </div>
+      </section>
+
       {/* ── FAQ — the honest answers people check before trusting a job tool ── */}
-      <section className="px-6 py-20 max-w-3xl mx-auto">
-        <h2 className="text-center text-3xl font-bold mb-12" style={{ color: "var(--text)" }}>Common questions</h2>
+      <section className="px-6 py-16 max-w-3xl mx-auto">
+        <div className="flex items-end justify-between gap-4 mb-10">
+          <h2 className="text-3xl font-bold" style={{ color: "var(--text)" }}>Common questions</h2>
+          <a href="/faq" className="text-sm font-semibold hover:underline" style={{ color: "var(--primary)" }}>
+            All FAQs →
+          </a>
+        </div>
         <div className="space-y-4">
-          {faqs.map((f) => (
+          {FAQS.slice(0, 5).map((f) => (
             <details
               key={f.q}
               className="group rounded-lg px-5 py-4"
@@ -147,7 +231,7 @@ export default function Home() {
       </section>
 
       {/* ── Footer CTA ── */}
-      <section className="text-center px-6 py-24">
+      <section className="text-center px-6 py-20">
         <h2 className="text-3xl md:text-4xl font-bold mb-4" style={{ color: "var(--text)" }}>
           Stop scrolling job boards.<br />
           <span className="text-gradient">Start getting hired.</span>
@@ -163,17 +247,7 @@ export default function Home() {
         </a>
       </section>
 
-      {/* ── Footer ── */}
-      <footer className="px-6 py-8 text-center text-sm" style={{ borderTop: "1px solid var(--border)", color: "var(--text-muted)" }}>
-        <p>
-          Built by{" "}
-          <a href="https://gargey-patel-portfolio.vercel.app" className="hover:underline" style={{ color: "var(--primary)" }}>
-            Gargey Patel
-          </a>{" "}
-          · gargey@dctwu.com
-        </p>
-        <AiDisclosure />
-      </footer>
+      <PublicFooter />
     </main>
   );
 }

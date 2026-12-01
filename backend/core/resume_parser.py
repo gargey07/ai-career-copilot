@@ -16,7 +16,7 @@ import pdfplumber
 from docx import Document
 
 from core.ai import get_ai_provider
-from database.supabase_client import get_supabase
+from database.neon_client import save_stored_file
 
 logger = logging.getLogger(__name__)
 
@@ -138,24 +138,10 @@ async def parse_resume_text(resume_text: str) -> dict:
 
 def upload_resume_file(file_bytes: bytes, storage_path: str, content_type: str) -> str:
     """
-    Uploads a raw resume file to the PRIVATE 'resume-uploads' bucket.
-    Returns the storage path (not a public URL — this bucket is private,
-    contains PII, and is only ever read by the backend's service_role key).
+    Stores a raw resume file in the PRIVATE 'resume-uploads' bucket in Neon.
+    Returns the storage path (served only via short-lived signed admin URLs).
     """
-    supabase = get_supabase()
-
-    try:
-        supabase.storage.create_bucket(RESUME_UPLOADS_BUCKET, options={"public": False})
-        logger.info(f"   Created storage bucket: {RESUME_UPLOADS_BUCKET}")
-    except Exception:
-        pass
-
-    supabase.storage.from_(RESUME_UPLOADS_BUCKET).upload(
-        path=storage_path,
-        file=file_bytes,
-        file_options={"content-type": content_type, "upsert": "true"},
-    )
-    return storage_path
+    return save_stored_file(RESUME_UPLOADS_BUCKET, storage_path, file_bytes, content_type)
 
 
 def build_resume_text_from_profile(profile: dict) -> str:

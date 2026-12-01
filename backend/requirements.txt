@@ -1,60 +1,37 @@
 # ── Core Framework ──────────────────────────────────────
-fastapi==0.111.0
-uvicorn[standard]==0.29.0
-python-dotenv==1.0.1
-pydantic==2.7.1
-pydantic-settings==2.3.0
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-dotenv>=1.0.1
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
 
-# ── Database ─────────────────────────────────────────────
-supabase==2.4.3
-sqlalchemy[asyncio]==2.0.30
-asyncpg==0.29.0
-pgvector==0.3.2
+# ── Database (Neon Serverless PostgreSQL + pgvector) ────
+psycopg[binary]>=3.2.0
 
-# ── Task Queue ───────────────────────────────────────────
-rq==1.16.2
-redis==5.0.4
-rq-scheduler==0.13.1
-
-# ── Job Fetchers (HTTP) ──────────────────────────────────
-httpx==0.27.0
-aiohttp==3.9.5
-beautifulsoup4==4.12.3
+# ── Job Fetchers & HTTP ─────────────────────────────────
+httpx>=0.27.0
+beautifulsoup4>=4.12.3
 
 # ── AI ───────────────────────────────────────────────────
-google-generativeai==0.7.2
-openai==1.30.1                 # fallback provider
+google-generativeai>=0.8.0
+openai>=1.50.0                 # fallback waterfall providers
 
-# ── PDF Generation ───────────────────────────────────────
-playwright==1.44.0
-# Alternative engine (PDF_ENGINE=weasyprint) — pure-Python, no Chromium
-# process. Needs system libs (pango/cairo) at IMPORT time only; the import
-# is lazy and render_pdf falls back to chromium, so a host without them
-# still deploys and renders fine on the default engine.
-weasyprint==66.0
+# ── PDF Generation (pure Python — serverless-safe) ──────
+fpdf2>=2.8.0
 
 # ── Resume Upload Parsing ─────────────────────────────────
-pdfplumber==0.11.1              # PDF text extraction (MIT licensed)
-python-docx==1.1.2              # DOCX text extraction
+pdfplumber>=0.11.1              # PDF text extraction
+python-docx>=1.1.2              # DOCX text extraction
 
 # ── Email ────────────────────────────────────────────────
-resend==2.1.0
-aiosmtplib==3.0.1              # async Gmail SMTP fallback
-jinja2==3.1.4                  # HTML email templates
-
-# ── File Storage (R2 / S3) ───────────────────────────────
-boto3==1.34.113                # S3-compatible (works with Cloudflare R2)
+resend>=2.1.0
+jinja2>=3.1.4                  # HTML resume preview & email templates
 
 # ── Utils ────────────────────────────────────────────────
-python-jose[cryptography]==3.3.0   # JWT
-passlib[bcrypt]==1.7.4
-python-multipart==0.0.9
-APScheduler==3.10.4
-numpy==1.26.4
-tenacity==8.3.0                    # retry logic for API calls
+python-multipart>=0.0.9
+tenacity>=8.3.0                    # retry logic for API calls
 
 # ── Dev / Testing ────────────────────────────────────────
-pytest==8.2.2
-pytest-asyncio==0.23.7
-pytest-httpx==0.30.0
-httpx==0.27.0
+pytest>=8.2.2
+pytest-asyncio>=0.23.7
+pytest-httpx>=0.30.0

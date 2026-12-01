@@ -3,6 +3,8 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Loader2, Mail } from "lucide-react";
+import { API_URL } from "@/lib/api";
+import { saveStoredProfile } from "@/lib/localProfile";
 
 export function LoginClient() {
   const router = useRouter();
@@ -20,9 +22,10 @@ export function LoginClient() {
     setError("");
 
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/auth/send-otp`, {
+      const res = await fetch(`${API_URL}/api/auth/send-otp`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({ email }),
       });
 
@@ -47,9 +50,10 @@ export function LoginClient() {
     setError("");
 
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/auth/verify-otp`, {
+      const res = await fetch(`${API_URL}/api/auth/verify-otp`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({ email, code: otp }),
       });
 
@@ -58,8 +62,13 @@ export function LoginClient() {
         throw new Error(data?.detail || "Invalid code");
       }
 
+      const data = await res.json().catch(() => null);
+      if (data?.id && data?.token) {
+        saveStoredProfile({ id: data.id, name: data.name || "User", token: data.token });
+      }
+
       // Success, redirect to dashboard
-      router.push("/dashboard");
+      router.push(data?.token ? `/dashboard?t=${encodeURIComponent(data.token)}` : "/dashboard");
     } catch (err: any) {
       setError(err.message || "An error occurred");
     } finally {

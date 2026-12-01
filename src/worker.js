@@ -31,6 +31,13 @@ import {
 
 const app = new Hono();
 
+function toDateStr(val) {
+  if (!val) return null;
+  if (val instanceof Date) return val.toISOString().slice(0, 10);
+  const s = String(val);
+  return s.length >= 10 ? s.slice(0, 10) : s;
+}
+
 app.onError((err, c) => {
   return c.json({ detail: String(err?.message || "Internal Server Error") }, 500);
 });
@@ -534,7 +541,7 @@ app.get("/api/users/:userId/dashboard", async (c) => {
     id: r.id,
     match_score: r.match_score,
     pdf_url: r.pdf_url,
-    digest_date: r.digest_date,
+    digest_date: toDateStr(r.digest_date),
     status: r.status,
     applied_at: r.applied_at,
     feedback: r.feedback,
@@ -861,7 +868,7 @@ app.get("/api/admin/overview", async (c) => {
         applied: stats.applied || 0,
         interviewing: 0,
         offered: 0,
-        last_digest_date: stats.last_digest || null,
+        last_digest_date: toDateStr(stats.last_digest),
       };
     })
   );
@@ -973,7 +980,10 @@ app.get("/api/admin/users/:userId/inspect", async (c) => {
     FROM user_jobs uj JOIN jobs j ON j.id = uj.job_id
     WHERE uj.user_id = ${userId} ORDER BY uj.match_score DESC
   `;
-  return c.json({ user: uRows[0], matches: mRows });
+  return c.json({
+    user: uRows[0],
+    matches: mRows.map((r) => ({ ...r, digest_date: toDateStr(r.digest_date) })),
+  });
 });
 
 app.patch("/api/admin/users/:userId/overrides", async (c) => {

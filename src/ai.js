@@ -79,7 +79,11 @@ async function callOpenAIText(env, prompt, temperature = 0.3) {
   return (data?.choices?.[0]?.message?.content || "").trim();
 }
 
-export async function generateText(env, prompt, temperature = 0.3) {
+export async function generateText(env, prompt, tempOrOpts = 0.3) {
+  const temperature =
+    typeof tempOrOpts === "object" && tempOrOpts !== null
+      ? Number(tempOrOpts.temperature ?? 0.3)
+      : Number(tempOrOpts ?? 0.3);
   const providers = [];
   if (env.GEMINI_API_KEY) providers.push({ name: "gemini", fn: () => callGeminiText(env, prompt, temperature) });
   if (env.COHERE_API_KEY) providers.push({ name: "cohere", fn: () => callCohereText(env, prompt, temperature) });

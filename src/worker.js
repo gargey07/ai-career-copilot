@@ -8,6 +8,7 @@ import {
   getStoredFile,
   deleteStoredPrefix,
   checkBudget,
+  uint8ToBase64,
 } from "./db.js";
 import {
   constantTimeEqual,
@@ -372,6 +373,52 @@ app.post("/api/resumes/upload", async (c) => {
       SET status = 'failed', error_message = 'Something went wrong parsing your resume. Try again or fill in manually.'
       WHERE id = ${jobId}
     `;
+    return c.json({ job_id: jobId, status: "failed" }, 202);
+  }
+});
+
+app.post("/api/resumes/upload-url", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  let rawUrl = String(body.url || "").trim();
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+    return c.json({ detail: "Please enter a valid https:// URL to your resume." }, 400);
+  }
+  const driveMatch = rawUrl.match(/drive\.google\.com\/file\/d\/([^/]+)/i);
+  if (driveMatch) {
+    rawUrl = `https://drive.google.com/uc?export=download&id=${driveMatch[1]}`;
+  }
+  const sql = getSql(c.env);
+  const jobId = crypto.randomUUID();
+  await sql`
+    INSERT INTO resume_parse_jobs (id, source, file_path, status)
+    VALUES (${jobId}, 'url', ${rawUrl.slice(0, 500)}, 'processing')
+  `;
+  try {
+    const resp = await fetch(rawUrl, {
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; AICareerCopilot/1.0)" },
+      redirect: "follow",
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    let text = "";
+    if (ct.includes("pdf") || rawUrl.toLowerCase().includes(".pdf") || (bytes[0] === 0x25 && bytes[1] === 0x50)) {
+      const pdf = await getDocumentProxy(bytes);
+      const extracted = await extractPdfText(pdf, { mergePages: true });
+      text = String(extracted?.text || "");
+    } else {
+      text = new TextDecoder().decode(bytes).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+    }
+    if (text.trim().length < 40) {
+      await sql`UPDATE resume_parse_jobs SET status = 'failed', error_message = 'Could not extract enough text from that link.' WHERE id = ${jobId}`;
+      return c.json({ job_id: jobId, status: "failed" }, 202);
+    }
+    const parsed = await parseResumeWithAI(c.env, text);
+    parsed.raw_text = text;
+    await sql`UPDATE resume_parse_jobs SET status = 'done', result = ${JSON.stringify(parsed)}::jsonb WHERE id = ${jobId}`;
+    return c.json({ job_id: jobId, status: "done" }, 202);
+  } catch {
+    await sql`UPDATE resume_parse_jobs SET status = 'failed', error_message = 'Could not fetch or parse that URL — try uploading a PDF instead.' WHERE id = ${jobId}`;
     return c.json({ job_id: jobId, status: "failed" }, 202);
   }
 });
@@ -820,6 +867,390 @@ app.post("/api/users/:userId/matches/:matchId/job-feedback", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const sql = getSql(c.env);
   await sql`UPDATE user_jobs SET job_feedback = 'not_relevant', job_feedback_reason = ${body.reason || ""} WHERE id = ${matchId} AND user_id = ${userId}`;
+  return c.json({ status: "ok" });
+});
+
+async function extractJobDraftFromText(env, rawText, sourceUrl = "") {
+  const clipped = String(rawText || "").slice(0, 12000);
+  const prompt = `Extract structured job posting fields from the text below. Return ONLY valid JSON with keys:
+{
+  "title": string,
+  "company": string,
+  "location": string,
+  "description": string (clean summary + key requirements, max 2500 chars),
+  "employment_type": string (e.g. "Full-time", "Contract", "Internship", or ""),
+  "is_remote": boolean
+}
+
+Job text:
+${clipped}`;
+  try {
+    const out = await generateText(env, prompt, { temperature: 0.1, maxTokens: 900 });
+    const m = out.match(/\{[\s\S]*\}/);
+    if (m) {
+      const parsed = JSON.parse(m[0]);
+      if (parsed.title || parsed.description) {
+        return {
+          title: String(parsed.title || "").trim() || "Untitled Role",
+          company: String(parsed.company || "").trim(),
+          location: String(parsed.location || "").trim(),
+          description: String(parsed.description || clipped).trim().slice(0, 4000),
+          employment_type: String(parsed.employment_type || "").trim(),
+          is_remote: Boolean(parsed.is_remote),
+        };
+      }
+    }
+  } catch {
+    // fallback below
+  }
+  const lines = clipped.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  return {
+    title: lines[0]?.slice(0, 120) || "Untitled Role",
+    company: lines[1]?.slice(0, 80) || "",
+    location: /\bremote\b/i.test(clipped) ? "Remote" : "",
+    description: clipped.slice(0, 4000),
+    employment_type: /\bintern/i.test(clipped) ? "Internship" : /\bcontract/i.test(clipped) ? "Contract" : "Full-time",
+    is_remote: /\bremote\b/i.test(clipped),
+  };
+}
+
+async function computeRecruiterEval(env, user, job) {
+  const keywords = extractJobKeywords(job.title, job.description);
+  const { pct, matched, missing } = computeKeywordMatch(user.resume_text || "", keywords);
+  const fallbackVerdict = pct >= 70 ? "apply" : pct >= 45 ? "stretch" : "skip";
+  const prompt = `You are a candid technical recruiter. Evaluate this candidate's resume against the job posting and return ONLY valid JSON:
+{
+  "verdict": "apply" | "stretch" | "skip",
+  "match_pct": number (0-100),
+  "headline": string (1 crisp sentence),
+  "strengths": string[] (2-3 short bullets),
+  "gaps": string[] (1-3 short bullets),
+  "tip": string (1 actionable tip before applying)
+}
+
+Job Title: ${job.title || ""}
+Company: ${job.company || ""}
+Job Description:
+${String(job.description || "").slice(0, 3500)}
+
+Candidate Resume:
+${String(user.resume_text || "").slice(0, 4500)}`;
+
+  try {
+    const out = await generateText(env, prompt, { temperature: 0.2, maxTokens: 700 });
+    const m = out.match(/\{[\s\S]*\}/);
+    if (m) {
+      const parsed = JSON.parse(m[0]);
+      if (parsed.verdict && parsed.headline) {
+        return {
+          verdict: ["apply", "stretch", "skip"].includes(String(parsed.verdict).toLowerCase())
+            ? String(parsed.verdict).toLowerCase()
+            : fallbackVerdict,
+          match_pct: Number(parsed.match_pct) || pct,
+          headline: String(parsed.headline),
+          strengths: Array.isArray(parsed.strengths) ? parsed.strengths.slice(0, 4).map(String) : [],
+          gaps: Array.isArray(parsed.gaps) ? parsed.gaps.slice(0, 4).map(String) : [],
+          tip: String(parsed.tip || ""),
+        };
+      }
+    }
+  } catch {
+    // fallback below
+  }
+  return {
+    verdict: fallbackVerdict,
+    match_pct: pct,
+    headline:
+      pct >= 70
+        ? "Strong keyword alignment with your background."
+        : pct >= 45
+        ? "Partial alignment — highlight your closest projects and missing skills."
+        : "Significant skill gaps compared to the job requirements.",
+    strengths: matched.length ? [`Matches key skills: ${matched.slice(0, 5).join(", ")}`] : ["Relevant transferable experience"],
+    gaps: missing.length ? [`Missing keywords: ${missing.slice(0, 5).join(", ")}`] : [],
+    tip: "Tailor your summary and skills section to mirror the core requirements before applying.",
+  };
+}
+
+app.post("/api/users/:userId/job-intake/extract", async (c) => {
+  const userId = c.req.param("userId");
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+
+  const form = await c.req.formData().catch(() => null);
+  if (!form) return c.json({ detail: "Invalid form upload." }, 400);
+
+  const url = String(form.get("url") || "").trim();
+  const text = String(form.get("text") || "").trim();
+  const image = form.get("image");
+
+  if (text) {
+    if (text.length < 30) return c.json({ detail: "Please paste at least a short job description." }, 400);
+    const draft = await extractJobDraftFromText(c.env, text);
+    return c.json({ status: "ok", draft });
+  }
+
+  if (url) {
+    if (!/^https?:\/\//i.test(url)) {
+      return c.json({ detail: "Please enter a valid https:// job URL." }, 400);
+    }
+    try {
+      const resp = await fetch(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+        redirect: "follow",
+      });
+      if (!resp.ok) {
+        return c.json({ detail: `That site returned HTTP ${resp.status} — try pasting the job text instead.` }, 400);
+      }
+      const html = await resp.text();
+      const plain = html
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+        .replace(/<[^>]+>/g, "\n")
+        .replace(/&nbsp;/gi, " ")
+        .replace(/&amp;/gi, "&")
+        .replace(/&lt;/gi, "<")
+        .replace(/&gt;/gi, ">")
+        .replace(/\n{3,}/g, "\n\n")
+        .replace(/[ \t]{2,}/g, " ")
+        .trim();
+      if (plain.length < 120) {
+        return c.json({ detail: "Couldn't read enough job text from that link (site may require login or JS) — try pasting the job text instead." }, 400);
+      }
+      const draft = await extractJobDraftFromText(c.env, plain, url);
+      return c.json({ status: "ok", draft });
+    } catch {
+      return c.json({ detail: "Couldn't reach that URL — try pasting the job text instead." }, 400);
+    }
+  }
+
+  if (image && typeof image.arrayBuffer === "function") {
+    const geminiKey = c.env.GEMINI_API_KEY;
+    if (!geminiKey) {
+      return c.json({ detail: "Screenshot reading is unavailable right now — try pasting the job text instead." }, 400);
+    }
+    try {
+      const bytes = new Uint8Array(await image.arrayBuffer());
+      if (bytes.length > 5 * 1024 * 1024) {
+        return c.json({ detail: "Screenshot exceeds 5MB limit." }, 400);
+      }
+      const b64 = uint8ToBase64(bytes);
+      const mime = image.type || "image/png";
+      const gResp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{
+              parts: [
+                { text: 'Extract the job posting from this screenshot as JSON: {"title": string, "company": string, "location": string, "description": string, "employment_type": string, "is_remote": boolean}. Return ONLY valid JSON.' },
+                { inlineData: { mimeType: mime, data: b64 } },
+              ],
+            }],
+            generationConfig: { temperature: 0.1, maxOutputTokens: 1000 },
+          }),
+        }
+      );
+      if (!gResp.ok) throw new Error(`Gemini ${gResp.status}`);
+      const gData = await gResp.json();
+      const raw = gData?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      const m = raw.match(/\{[\s\S]*\}/);
+      if (!m) throw new Error("No JSON");
+      const parsed = JSON.parse(m[0]);
+      return c.json({
+        status: "ok",
+        draft: {
+          title: String(parsed.title || "Untitled Role"),
+          company: String(parsed.company || ""),
+          location: String(parsed.location || ""),
+          description: String(parsed.description || ""),
+          employment_type: String(parsed.employment_type || ""),
+          is_remote: Boolean(parsed.is_remote),
+        },
+      });
+    } catch {
+      return c.json({ detail: "Couldn't read that screenshot — try pasting the job text instead." }, 400);
+    }
+  }
+
+  return c.json({ detail: "Provide a job URL, pasted job text, or screenshot." }, 400);
+});
+
+app.post("/api/users/:userId/job-intake/confirm", async (c) => {
+  const userId = c.req.param("userId");
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const body = await c.req.json().catch(() => ({}));
+  const title = String(body.title || "").trim();
+  const description = String(body.description || "").trim();
+  if (!title || !description) {
+    return c.json({ detail: "Job title and description are required." }, 400);
+  }
+  const sql = getSql(c.env);
+  const uRows = await sql`SELECT * FROM users WHERE id = ${userId} LIMIT 1`;
+  if (!uRows.length) return c.json({ detail: "User not found." }, 404);
+  const user = uRows[0];
+
+  const sourceUrl = String(body.url || "").trim() || `user-submitted://${crypto.randomUUID()}`;
+  const jobRows = await sql`
+    INSERT INTO jobs (title, company, location, is_remote, description, source, source_url, search_category)
+    VALUES (
+      ${title},
+      ${body.company || "Company"},
+      ${body.location || (body.is_remote ? "Remote" : "Not specified")},
+      ${Boolean(body.is_remote)},
+      ${description.slice(0, 8000)},
+      'user_submitted',
+      ${sourceUrl},
+      ${user.job_category || "fullstack_developer"}
+    )
+    ON CONFLICT (source_url)
+    DO UPDATE SET title = EXCLUDED.title, company = EXCLUDED.company, description = EXCLUDED.description
+    RETURNING id, title, company, description, location, is_remote
+  `;
+  const job = jobRows[0];
+  const recruiterEval = await computeRecruiterEval(c.env, user, job);
+  const today = new Date().toISOString().slice(0, 10);
+
+  const matchRows = await sql`
+    INSERT INTO user_jobs (user_id, job_id, match_score, digest_date, status, recruiter_eval)
+    VALUES (${userId}, ${job.id}, ${Math.round(recruiterEval.match_pct || 70)}, ${today}, 'matched', ${JSON.stringify(recruiterEval)}::jsonb)
+    ON CONFLICT (user_id, job_id, digest_date)
+    DO UPDATE SET match_score = EXCLUDED.match_score, recruiter_eval = EXCLUDED.recruiter_eval
+    RETURNING id
+  `;
+  return c.json({ status: "ok", match_id: matchRows[0].id, recruiter_eval: recruiterEval });
+});
+
+app.post("/api/users/:userId/matches/:matchId/analyze", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const sql = getSql(c.env);
+  const rows = await sql`
+    SELECT uj.id, j.title, j.company, j.description
+    FROM user_jobs uj JOIN jobs j ON j.id = uj.job_id
+    WHERE uj.id = ${matchId} AND uj.user_id = ${userId} LIMIT 1
+  `;
+  if (!rows.length) return c.json({ detail: "Match not found." }, 404);
+  const uRows = await sql`SELECT * FROM users WHERE id = ${userId} LIMIT 1`;
+  const user = uRows[0] || {};
+  const recruiterEval = await computeRecruiterEval(c.env, user, rows[0]);
+  await sql`
+    UPDATE user_jobs SET recruiter_eval = ${JSON.stringify(recruiterEval)}::jsonb
+    WHERE id = ${matchId} AND user_id = ${userId}
+  `;
+  return c.json({ status: "ok", recruiter_eval: recruiterEval });
+});
+
+async function generateAndStoreMatchPdf(c, userId, matchId, { forceTailor = true } = {}) {
+  const sql = getSql(c.env);
+  const rows = await sql`
+    SELECT uj.id, uj.optimized_resume_text, j.title, j.company, j.description
+    FROM user_jobs uj JOIN jobs j ON j.id = uj.job_id
+    WHERE uj.id = ${matchId} AND uj.user_id = ${userId} LIMIT 1
+  `;
+  if (!rows.length) return c.json({ detail: "Match not found." }, 404);
+  const row = rows[0];
+  const uRows = await sql`SELECT * FROM users WHERE id = ${userId} LIMIT 1`;
+  const u = uRows[0] || {};
+  let resumeText = row.optimized_resume_text || u.resume_text || "";
+  if (!resumeText.trim()) {
+    return c.json({ detail: "Add your resume text in your profile first." }, 400);
+  }
+  if (forceTailor && !row.optimized_resume_text) {
+    try {
+      const prompt = `Tailor this candidate's resume for the target job. Keep all facts, dates, companies, and degrees 100% truthful (never invent roles or skills). Emphasize relevant skills and use clear uppercase section headers: SUMMARY, PROFESSIONAL EXPERIENCE, PROJECTS, SKILLS, EDUCATION. Return ONLY plain text (no markdown fences).
+
+Target Job: ${row.title} at ${row.company}
+Job Description:
+${String(row.description || "").slice(0, 2500)}
+
+Candidate Resume:
+${resumeText.slice(0, 6000)}`;
+      const tailored = await generateText(c.env, prompt, { temperature: 0.25, maxTokens: 1600 });
+      if (tailored && tailored.trim().length > 150) {
+        resumeText = tailored.trim();
+      }
+    } catch {
+      // fall back to base resume_text
+    }
+  }
+  const pdfBytes = await renderResumePdfBytes({
+    userName: u.name || "Applicant",
+    userEmail: u.email || "",
+    jobTitle: row.title || "",
+    resumeText,
+    templateName: u.resume_template || "professional",
+    targetRole: (u.target_roles || [])[0] || "",
+    userLocation: u.location || "",
+    linkedinUrl: u.linkedin_url || "",
+    portfolioUrl: u.portfolio_url || "",
+    githubUrl: u.github_url || "",
+  });
+  const storagePath = `${userId}/${matchId}.pdf`;
+  await saveStoredFile(c.env, "resumes", storagePath, pdfBytes, "application/pdf");
+  const pdfUrl = `${originFromReq(c)}/api/files/resumes/${storagePath}`;
+  await sql`
+    UPDATE user_jobs SET optimized_resume_text = ${resumeText}, pdf_url = ${pdfUrl}, status = 'pdf_ready'
+    WHERE id = ${matchId} AND user_id = ${userId}
+  `;
+  return c.json({ status: "done", pdf_url: pdfUrl });
+}
+
+app.post("/api/users/:userId/matches/:matchId/generate-resume", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  return generateAndStoreMatchPdf(c, userId, matchId, { forceTailor: true });
+});
+
+app.post("/api/users/:userId/matches/:matchId/retry-pdf", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  return generateAndStoreMatchPdf(c, userId, matchId, { forceTailor: false });
+});
+
+app.post("/api/users/:userId/matches/:matchId/generate-cover-letter", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const body = await c.req.json().catch(() => ({}));
+  const sql = getSql(c.env);
+  const rows = await sql`
+    SELECT uj.id, uj.cover_letter_text, uj.optimized_resume_text, j.title, j.company, j.description
+    FROM user_jobs uj JOIN jobs j ON j.id = uj.job_id
+    WHERE uj.id = ${matchId} AND uj.user_id = ${userId} LIMIT 1
+  `;
+  if (!rows.length) return c.json({ detail: "Match not found." }, 404);
+  const row = rows[0];
+  if (row.cover_letter_text && !body.regenerate) {
+    return c.json({ status: "ok", cover_letter: row.cover_letter_text });
+  }
+  const uRows = await sql`SELECT name, resume_text FROM users WHERE id = ${userId} LIMIT 1`;
+  const u = uRows[0] || {};
+  const prompt = `Write a concise, genuine, tailored cover letter (around 180-220 words, plain text, no placeholders like [Date]) for ${u.name || "the candidate"} applying to ${row.title} at ${row.company}.
+
+Job Description:
+${String(row.description || "").slice(0, 2500)}
+
+Candidate Resume:
+${String(row.optimized_resume_text || u.resume_text || "").slice(0, 4000)}`;
+  const letter = await generateText(c.env, prompt, { temperature: 0.35, maxTokens: 700 });
+  await sql`
+    UPDATE user_jobs SET cover_letter_text = ${letter.trim()}
+    WHERE id = ${matchId} AND user_id = ${userId}
+  `;
+  return c.json({ status: "ok", cover_letter: letter.trim() });
+});
+
+app.patch("/api/users/:userId/matches/:matchId/cover-letter", async (c) => {
+  const { userId, matchId } = c.req.param();
+  try { await requireDashboardToken(c, userId); } catch (r) { return r; }
+  const body = await c.req.json().catch(() => ({}));
+  const text = String(body.text || "").trim().slice(0, 10000);
+  const sql = getSql(c.env);
+  await sql`UPDATE user_jobs SET cover_letter_text = ${text} WHERE id = ${matchId} AND user_id = ${userId}`;
   return c.json({ status: "ok" });
 });
 
